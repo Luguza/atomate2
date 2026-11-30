@@ -12,22 +12,24 @@ if TYPE_CHECKING:
     from atomate2.vampire.schemas.vampire_output import VampireOutput
 
 # Why the convergence loop ended: the fit met the tolerance, every candidate was
-# computed, or no candidate left was worth its atoms.
-StopReason = Literal["converged", "candidates_exhausted", "not_worth_its_atoms"]
+# computed, or a round did not lower the leave-one-out error.
+StopReason = Literal["converged", "candidates_exhausted", "stalled"]
 
-# JSON has no infinity; write `Infinity` so an infinite leave-one-out error reloads.
-KEEP_INFINITY = ConfigDict(ser_json_inf_nan="constants")
+# Pydantic config that writes an infinite float as `Infinity` in JSON, not `null`,
+# so it reloads as a float.
+JSON_INFINITY_CONFIG = ConfigDict(ser_json_inf_nan="constants")
 
 
 class ExchangeRound(BaseModel):
     """Summary of the Heisenberg fit after one round of selected orderings."""
 
-    model_config = KEEP_INFINITY
+    model_config = JSON_INFINITY_CONFIG
 
-    new_ordering_atoms: list[int] = Field(
-        description="Number of atoms in the supercell of each ordering the round added."
+    added_atom_counts: list[int] = Field(
+        description="The atoms in each ordering this round added, one entry per "
+        "ordering."
     )
-    num_orderings: int = Field(
+    total_orderings: int = Field(
         description="Number of orderings the fit used, from this and earlier rounds."
     )
     ex_params: dict[str, float] = Field(
@@ -41,11 +43,32 @@ class ExchangeRound(BaseModel):
         "the others, in meV per magnetic ion; infinite if one ordering alone fixes a J."
     )
 
+    @classmethod
+    def from_model(
+        cls, heisenberg_model: HeisenbergModel, added_atom_counts: list[int]
+    ) -> ExchangeRound:
+        """Construct the summary of a round from the model fitted after it.
+
+        Parameters
+        ----------
+        heisenberg_model : HeisenbergModel
+            The model fitted on the orderings of this and earlier rounds.
+        added_atom_counts : list[int]
+            The atoms in each ordering this round added.
+        """
+        return cls(
+            added_atom_counts=added_atom_counts,
+            total_orderings=len(heisenberg_model.structures),
+            ex_params=heisenberg_model.ex_params,
+            residual=heisenberg_model.residual,
+            leave_one_out_error=heisenberg_model.leave_one_out_error,
+        )
+
 
 class ExchangeFit(BaseModel):
     """Final Heisenberg model of the convergence loop and the summary of each round."""
 
-    model_config = KEEP_INFINITY
+    model_config = JSON_INFINITY_CONFIG
 
     heisenberg_model: HeisenbergModel = Field(
         description="The model fitted on the orderings of all rounds."
@@ -64,7 +87,7 @@ class ExchangeDocument(BaseModel):
     critical-temperature step was run.
     """
 
-    model_config = KEEP_INFINITY
+    model_config = JSON_INFINITY_CONFIG
 
     formula: str | None = Field(
         None,
@@ -127,7 +150,7 @@ class ExchangeDocument(BaseModel):
         None,
         description="The limits of the convergence loop the fit ran with: the maker's "
         "leave_one_out_tolerance and max_magnetic_sites, and the fixed "
-        "max_cell_size, orderings_per_parameter and atom_cost_weight.",
+        "max_cell_size and orderings_per_parameter.",
     )
     critical_temp: float | None = Field(
         None,

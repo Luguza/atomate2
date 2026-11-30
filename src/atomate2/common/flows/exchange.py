@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING
 from jobflow import Flow, Maker
 
 from atomate2.common.jobs.exchange import (
-    ATOM_COST_WEIGHT,
     MAX_CELL_SIZE,
     ORDERINGS_PER_PARAMETER,
     build_exchange_doc,
@@ -40,17 +39,18 @@ class ExchangeMaker(Maker):
     Hamiltonian to their static energies with pymatgen's ``HeisenbergMapper``. Each
     round runs statics only for the orderings that add the most information to the
     fit per atom (D-optimal design), until every J within the cutoff is resolved
-    and the fit's leave-one-out error is at most ``leave_one_out_tolerance``, or
-    until the candidates run out or none is worth its atoms. Each static is fitted
-    with its output moments. If the candidates cannot resolve every J within the
-    cutoff, the flow raises before any static runs.
+    and the fit's leave-one-out error is at most ``leave_one_out_tolerance``. It
+    also stops when the candidates run out, or when a round does not lower the
+    leave-one-out error: then more orderings do not help, and the cutoff or the
+    DFT noise limits the fit. Each static is fitted with its output moments. If the
+    candidates cannot resolve every J within the cutoff, the flow raises before any
+    static runs.
 
-    Besides ``leave_one_out_tolerance`` and ``max_magnetic_sites``, three fixed
-    limits shape the loop: supercells hold at most ``MAX_CELL_SIZE`` parent cells, a
+    Besides ``leave_one_out_tolerance`` and ``max_magnetic_sites``, two fixed limits
+    shape the loop: supercells hold at most ``MAX_CELL_SIZE`` parent cells, and a
     round selects at most ``ORDERINGS_PER_PARAMETER`` orderings per fitted
-    parameter, and a candidate must gain more than ``ATOM_COST_WEIGHT`` per parent
-    cell's worth of atoms. The output document records all five in
-    ``loop_limits``, and in ``stop_reason`` why the loop ended.
+    parameter. The output document records all four in ``loop_limits``, and in
+    ``stop_reason`` why the loop ended.
 
     Convergence refers to the J's within the cutoff, which assumes the exchange
     beyond it is negligible. To check that, run again with a larger ``cutoff`` in
@@ -155,7 +155,6 @@ class ExchangeMaker(Maker):
                 "max_magnetic_sites": self.max_magnetic_sites,
                 "max_cell_size": MAX_CELL_SIZE,
                 "orderings_per_parameter": ORDERINGS_PER_PARAMETER,
-                "atom_cost_weight": ATOM_COST_WEIGHT,
             },
             vampire_output=vampire_output,
             vampire_settings=vampire_settings,

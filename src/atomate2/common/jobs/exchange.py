@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import warnings
 from typing import TYPE_CHECKING, TypeAlias
 
@@ -37,8 +38,6 @@ if TYPE_CHECKING:
 
     # One round's static calculations, as run_ordering_calculations outputs them.
     RoundCalculations: TypeAlias = list[tuple[TaskDoc, dict, str]]
-    # Ordered structures with their origins (e.g. "fm", "afm").
-    Orderings: TypeAlias = tuple[list[Structure], list[str]]
 
 # Limits of the loop; every ExchangeDocument records them in loop_limits.
 # Largest supercell, in parent cells, to enumerate; pymatgen keeps the orderings of
@@ -46,9 +45,6 @@ if TYPE_CHECKING:
 MAX_CELL_SIZE = 8
 # A round selects up to this many orderings per fitted parameter (E0 and the J's).
 ORDERINGS_PER_PARAMETER = 2
-# Cost of a candidate, in units of log det(X^T X), per parent cell's worth of atoms
-# in its supercell; it is selected only if its information gain exceeds that.
-ATOM_COST_WEIGHT = 0.03
 
 # Ridge on X^T X, so log det is finite before the orderings fix every J.
 SELECTION_PRIOR = 1e-6
@@ -83,7 +79,7 @@ def enumerate_candidates(
     structure: Structure,
     heisenberg_settings: dict,
     max_magnetic_sites: int,
-) -> Orderings:
+) -> list[Structure]:
     """Return every ordering of `structure` in supercells of up to `max_magnetic_sites`.
 
     The cap is on magnetic sites, not volume: the number of orderings grows about
@@ -118,7 +114,7 @@ def enumerate_candidates(
             "so the loop cannot converge. Lower the cutoff in heisenberg_settings or "
             "raise max_magnetic_sites."
         )
-    return enumerator.ordered_structures, enumerator.ordered_structure_origins
+    return enumerator.ordered_structures
 
 
 def check_magnetic_sites(
@@ -165,7 +161,7 @@ def run_exchange_round(
     static_maker: Maker,
     heisenberg_settings: dict,
     leave_one_out_tolerance: float,
-    candidates: Orderings,
+    candidates: list[Structure],
     calculations: list[RoundCalculations],
     rounds: list[ExchangeRound],
 ) -> Response | ExchangeFit:
@@ -180,7 +176,10 @@ def run_exchange_round(
             known_structures, energies, structure, **heisenberg_settings
         )
         model = mapper.get_heisenberg_model()
-        rounds = [*rounds, summarize_round(model, calculations[-1])]
+        added_atom_counts = [
+            len(task.structure) for task, _metadata, _uuid in calculations[-1]
+        ]
+        rounds = [*rounds, ExchangeRound.from_model(model, added_atom_counts)]
 
         # pymatgen drops a J the orderings cannot separate with only a warning, and
         # the fit of the remaining J's can still meet the tolerance.
@@ -192,33 +191,26 @@ def run_exchange_round(
             return ExchangeFit(
                 heisenberg_model=model, rounds=rounds, stop_reason="converged"
             )
+        if leave_one_out_error_stalled(rounds):
+            return stop_unconverged(model, rounds, "stalled", leave_one_out_tolerance)
 
     selected, remaining = select_orderings(
         structure, candidates, known_structures, heisenberg_settings
     )
-    if not selected[0]:
+    if not selected:
         if model is None:
             raise ValueError("No candidate ordering to start the loop with.")
-        stop_reason: StopReason = (
-            "not_worth_its_atoms" if remaining[0] else "candidates_exhausted"
-        )
-        warnings.warn(
-            f"The J's did not converge ({stop_reason}): the leave-one-out error is "
-            f"{model.leave_one_out_error:.3g} meV per magnetic ion, above "
-            f"leave_one_out_tolerance={leave_one_out_tolerance}. If the DFT noise is "
-            "near the tolerance, raise leave_one_out_tolerance; if exchange beyond "
-            "the cutoff may matter, rerun with a larger cutoff in "
-            "heisenberg_settings; if the candidates ran out, raise "
-            "max_magnetic_sites.",
-            stacklevel=2,
-        )
-        return ExchangeFit(
-            heisenberg_model=model, rounds=rounds, stop_reason=stop_reason
+        return stop_unconverged(
+            model, rounds, "candidates_exhausted", leave_one_out_tolerance
         )
 
     # DECISION 4: commensurate k-point meshes per supercell plug in here, on the
     # static inputs of each ordering.
-    statics_job = run_ordering_calculations(selected, static_maker, relax_maker=None)
+    round_number = len(rounds) + 1
+    job_labels = [f"round {round_number}"] * len(selected)
+    statics_job = run_ordering_calculations(
+        (selected, job_labels), static_maker, relax_maker=None
+    )
     next_round_job = run_exchange_round(
         structure,
         static_maker,
@@ -233,19 +225,32 @@ def run_exchange_round(
     )
 
 
-def summarize_round(
-    model: HeisenbergModel, last_round: RoundCalculations
-) -> ExchangeRound:
-    """Return the summary of `model`, fitted after `last_round` added its orderings."""
-    return ExchangeRound(
-        new_ordering_atoms=[
-            len(task.structure) for task, _metadata, _uuid in last_round
-        ],
-        num_orderings=len(model.structures),
-        ex_params=model.ex_params,
-        residual=model.residual,
-        leave_one_out_error=model.leave_one_out_error,
+def leave_one_out_error_stalled(rounds: list[ExchangeRound]) -> bool:
+    """Return whether the last round failed to lower a finite leave-one-out error."""
+    if len(rounds) < 2:
+        return False
+    previous = rounds[-2].leave_one_out_error
+    latest = rounds[-1].leave_one_out_error
+    return math.isfinite(previous) and latest >= previous
+
+
+def stop_unconverged(
+    model: HeisenbergModel,
+    rounds: list[ExchangeRound],
+    stop_reason: StopReason,
+    leave_one_out_tolerance: float,
+) -> ExchangeFit:
+    """Warn that `model` missed the tolerance and return it as the final fit."""
+    warnings.warn(
+        f"The J's did not converge ({stop_reason}): the leave-one-out error is "
+        f"{model.leave_one_out_error:.3g} meV per magnetic ion, above "
+        f"leave_one_out_tolerance={leave_one_out_tolerance}. If the DFT noise is "
+        "near the tolerance, raise leave_one_out_tolerance; if exchange beyond "
+        "the cutoff may matter, rerun with a larger cutoff in heisenberg_settings; "
+        "if the candidates ran out, raise max_magnetic_sites.",
+        stacklevel=3,
     )
+    return ExchangeFit(heisenberg_model=model, rounds=rounds, stop_reason=stop_reason)
 
 
 # --- Selecting informative orderings ---
@@ -253,52 +258,41 @@ def summarize_round(
 
 def select_orderings(
     structure: Structure,
-    candidates: Orderings,
+    candidates: list[Structure],
     known_structures: list[Structure],
     heisenberg_settings: dict,
-) -> tuple[Orderings, Orderings]:
+) -> tuple[list[Structure], list[Structure]]:
     """Pick the candidates that add the most information per atom to the fit.
 
-    Greedy D-optimal design: each pick maximizes the gain in log det(X^T X) minus
-    its atom cost. Returns the selected and the remaining candidates.
+    Greedy D-optimal design: each pick maximizes the gain in log det(X^T X) per
+    parent cell in its supercell. Returns the selected and the remaining candidates.
     """
-    candidate_structures, _origins = candidates
     rows = selection_rows(
-        structure, [*known_structures, *candidate_structures], heisenberg_settings
+        structure, [*known_structures, *candidates], heisenberg_settings
     )
     known_rows, candidate_rows = np.split(rows, [len(known_structures)])
     num_parameters = rows.shape[1]
     information = known_rows.T @ known_rows + SELECTION_PRIOR * np.identity(
         num_parameters
     )
-    parent_cells = [
-        len(candidate) / len(structure) for candidate in candidate_structures
-    ]
+    parent_cells = [len(candidate) / len(structure) for candidate in candidates]
 
-    remaining = list(range(len(candidate_structures)))
+    remaining = list(range(len(candidates)))
     selected: list[int] = []
     while remaining and len(selected) < ORDERINGS_PER_PARAMETER * num_parameters:
         scores = [
             np.log1p(
                 candidate_rows[i] @ np.linalg.solve(information, candidate_rows[i])
             )
-            - ATOM_COST_WEIGHT * parent_cells[i]
+            / parent_cells[i]
             for i in remaining
         ]
         best = int(np.argmax(scores))
-        if scores[best] <= 0:
-            break
         chosen = remaining.pop(best)
         selected.append(chosen)
         information += np.outer(candidate_rows[chosen], candidate_rows[chosen])
 
-    return take(candidates, selected), take(candidates, remaining)
-
-
-def take(orderings: Orderings, indices: list[int]) -> Orderings:
-    """Return the orderings at `indices`, with their origins."""
-    structures, origins = orderings
-    return [structures[i] for i in indices], [origins[i] for i in indices]
+    return [candidates[i] for i in selected], [candidates[i] for i in remaining]
 
 
 def selection_rows(

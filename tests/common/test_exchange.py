@@ -8,7 +8,7 @@ exchange constants, so every converged fit must recover them.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import isclose
+from math import inf, isclose
 
 import pytest
 from emmet.core.tasks import OutputDoc, TaskDoc
@@ -21,11 +21,16 @@ from atomate2.common.jobs import exchange as exchange_jobs
 from atomate2.common.jobs.exchange import (
     MAX_CELL_SIZE,
     enumerate_candidates,
+    leave_one_out_error_stalled,
     run_exchange_round,
     select_orderings,
     symmetrize_to_paramagnetic_parent,
 )
-from atomate2.common.schemas.exchange import ExchangeDocument, ExchangeFit
+from atomate2.common.schemas.exchange import (
+    ExchangeDocument,
+    ExchangeFit,
+    ExchangeRound,
+)
 
 LATTICE_CONSTANT = 4.0  # Angstrom
 MOMENT = 3.0  # muB on each Mn
@@ -63,9 +68,8 @@ def make_ordering(parent: Structure, scaling, spin_sign) -> Structure:
     return supercell
 
 
-def make_orderings(parent: Structure) -> tuple[list[Structure], list[str]]:
-    structures = [make_ordering(parent, *ordering) for ordering in ORDERINGS.values()]
-    return structures, list(ORDERINGS)
+def make_orderings(parent: Structure) -> list[Structure]:
+    return [make_ordering(parent, *ordering) for ordering in ORDERINGS.values()]
 
 
 def model_energy(structure: Structure) -> float:
@@ -109,9 +113,7 @@ class ModelEnumerator:
     """Stands in for MagneticStructureEnumerator, which needs enumlib."""
 
     def __init__(self, structure: Structure, **_kwargs):
-        self.ordered_structures, self.ordered_structure_origins = make_orderings(
-            structure
-        )
+        self.ordered_structures = make_orderings(structure)
 
 
 @pytest.fixture
@@ -148,7 +150,6 @@ def test_enumerate_candidates_rejects_too_few_orderings(parent, monkeypatch):
     class FerromagnetOnly(ModelEnumerator):
         def __init__(self, structure: Structure, **_kwargs):
             self.ordered_structures = [make_ordering(parent, *ORDERINGS["fm"])]
-            self.ordered_structure_origins = ["fm"]
 
     monkeypatch.setattr(exchange_jobs, "MagneticStructureEnumerator", FerromagnetOnly)
 
@@ -158,31 +159,41 @@ def test_enumerate_candidates_rejects_too_few_orderings(parent, monkeypatch):
 
 def test_select_orderings_prefers_the_smaller_supercell(parent):
     a_afm_scaling, a_afm_sign = ORDERINGS["a_afm"]
-    candidates = (
-        [
-            make_ordering(parent, (4, 1, 1), a_afm_sign),
-            make_ordering(parent, a_afm_scaling, a_afm_sign),
-        ],
-        ["a_afm_large", "a_afm_small"],
-    )
+    large_supercell = make_ordering(parent, (4, 1, 1), a_afm_sign)
+    small_supercell = make_ordering(parent, a_afm_scaling, a_afm_sign)
     known = [make_ordering(parent, *ORDERINGS["fm"])]
 
-    (_structures, origins), _remaining = select_orderings(
-        parent, candidates, known, SETTINGS
+    selected, _remaining = select_orderings(
+        parent, [large_supercell, small_supercell], known, SETTINGS
     )
 
-    assert origins[0] == "a_afm_small"
+    assert selected[0] is small_supercell
 
 
-def test_select_orderings_skips_orderings_not_worth_their_atoms(parent):
-    # Repeats make the fit so well determined that one more ordering gains little.
-    known, _origins = make_orderings(parent)
-    candidates = ([make_ordering(parent, *ORDERINGS["g_afm"])], ["g_afm"])
+def make_round(leave_one_out_error: float) -> ExchangeRound:
+    return ExchangeRound(
+        added_atom_counts=[],
+        total_orderings=0,
+        ex_params={},
+        residual=0.0,
+        leave_one_out_error=leave_one_out_error,
+    )
 
-    selected, remaining = select_orderings(parent, candidates, known * 5, SETTINGS)
 
-    assert selected == ([], [])
-    assert remaining[1] == ["g_afm"]
+@pytest.mark.parametrize(
+    ("errors", "stalled"),
+    [
+        ([2.0], False),
+        ([2.0, 1.5], False),
+        ([2.0, 2.0], True),
+        ([2.0, 3.0], True),
+        ([inf, inf], False),
+    ],
+)
+def test_leave_one_out_error_stalled(errors, stalled):
+    rounds = [make_round(error) for error in errors]
+
+    assert leave_one_out_error_stalled(rounds) is stalled
 
 
 def test_run_exchange_round_converges_on_exact_energies(parent, memory_jobstore):
@@ -203,7 +214,7 @@ def test_run_exchange_round_converges_on_exact_energies(parent, memory_jobstore)
     assert fit.stop_reason == "converged"
     assert_recovers_exchange(fit.heisenberg_model.ex_params)
     assert len(fit.rounds) == 1
-    assert sorted(fit.rounds[0].new_ordering_atoms) == [2, 4, 8, 16]
+    assert sorted(fit.rounds[0].added_atom_counts) == [2, 4, 8, 16]
 
 
 def test_run_exchange_round_stops_when_candidates_run_out(parent, memory_jobstore):
