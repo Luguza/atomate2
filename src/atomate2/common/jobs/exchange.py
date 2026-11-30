@@ -104,7 +104,7 @@ def enumerate_candidates(
         },
     )
 
-    rows = selection_rows(structure, enumerator.ordered_structures, heisenberg_settings)
+    rows = design_matrix(structure, enumerator.ordered_structures, heisenberg_settings)
     fixable_parameters = np.linalg.matrix_rank(rows)
     num_parameters = rows.shape[1]
     if fixable_parameters < num_parameters:
@@ -267,7 +267,7 @@ def select_orderings(
     Greedy D-optimal design: each pick maximizes the gain in log det(X^T X) per
     parent cell in its supercell. Returns the selected and the remaining candidates.
     """
-    rows = selection_rows(
+    rows = design_matrix(
         structure, [*known_structures, *candidates], heisenberg_settings
     )
     known_rows, candidate_rows = np.split(rows, [len(known_structures)])
@@ -280,10 +280,14 @@ def select_orderings(
     remaining = list(range(len(candidates)))
     selected: list[int] = []
     while remaining and len(selected) < ORDERINGS_PER_PARAMETER * num_parameters:
+        # X: design matrix of the orderings so far, known and picked, one row each;
+        # A = `information` = X^T X plus the prior. x: the row of one candidate.
+        # X^T X is the sum of r^T r over the rows r of X, so adding x as a row of X
+        # turns A into A + x^T x, and
+        #   det(A + x^T x) = det(A) det(I + A^-1 x^T x) = det(A) (1 + x A^-1 x^T),
+        inverse_information = np.linalg.inv(information)
         scores = [
-            np.log1p(
-                candidate_rows[i] @ np.linalg.solve(information, candidate_rows[i])
-            )
+            np.log1p(candidate_rows[i] @ inverse_information @ candidate_rows[i])
             / parent_cells[i]
             for i in remaining
         ]
@@ -295,7 +299,7 @@ def select_orderings(
     return [candidates[i] for i in selected], [candidates[i] for i in remaining]
 
 
-def selection_rows(
+def design_matrix(
     structure: Structure, orderings: list[Structure], heisenberg_settings: dict
 ) -> np.ndarray:
     """Return one design-matrix row per ordering: 1 for E0, then its spin signs per J.
@@ -327,7 +331,7 @@ def selection_rows(
             ordering, 0.0, parent, matcher, default_magmoms=default_magmoms
         )
         rows.append([1.0, *computed.spin_products(signs_only=True).values()])
-    return np.array(rows).reshape(len(orderings), 1 + len(parent.interactions))
+    return np.array(rows)
 
 
 # --- Fitting the orderings ---
