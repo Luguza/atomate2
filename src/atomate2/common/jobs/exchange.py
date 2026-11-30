@@ -284,7 +284,7 @@ def select_orderings(
         # A = `information` = X^T X plus the prior. x: the row of one candidate.
         # X^T X is the sum of r^T r over the rows r of X, so adding x as a row of X
         # turns A into A + x^T x, and
-        #   det(A + x^T x) = det(A) det(I + A^-1 x^T x) = det(A) (1 + x A^-1 x^T),
+        #   det(A + x^T x) = det(A) det(I + A^-1 x^T x) = det(A) (1 + x A^-1 x^T).
         inverse_information = np.linalg.inv(information)
         scores = [
             np.log1p(candidate_rows[i] @ inverse_information @ candidate_rows[i])
