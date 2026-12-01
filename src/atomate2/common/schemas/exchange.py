@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -139,7 +140,8 @@ class ExchangeDocument(BaseModel):
     )
     critical_temperature: float | None = Field(
         None,
-        description="Critical (Curie/Neel) temperature in Kelvin from VAMPIRE, if run.",
+        description="Critical (Curie/Neel) temperature in Kelvin from VAMPIRE, if run "
+        "and its scan brackets the transition.",
     )
 
     @classmethod
@@ -166,10 +168,8 @@ class ExchangeDocument(BaseModel):
         vampire_settings : MonteCarloSettings or None
             The settings of that scan, if run.
 
-        Raises
-        ------
-        ValueError
-            If the VAMPIRE scan does not bracket the order-disorder transition.
+        If the VAMPIRE scan does not bracket the order-disorder transition, this
+        warns and leaves critical_temperature None; the scan itself is kept.
         """
         model = fit.heisenberg_model
         return cls(
@@ -187,6 +187,15 @@ class ExchangeDocument(BaseModel):
             vampire_settings=vampire_settings,
             vampire_output=vampire_output,
             critical_temperature=(
-                vampire_output.critical_temperature if vampire_output else None
+                critical_temperature_or_none(vampire_output) if vampire_output else None
             ),
         )
+
+
+def critical_temperature_or_none(vampire_output: VampireOutput) -> float | None:
+    """Return the scan's critical temperature, or None and a warning if it is missed."""
+    try:
+        return vampire_output.critical_temperature
+    except ValueError as error:
+        warnings.warn(f"No critical temperature: {error}", stacklevel=2)
+        return None

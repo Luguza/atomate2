@@ -31,6 +31,7 @@ from atomate2.common.schemas.exchange import (
     ExchangeDocument,
     ExchangeFit,
     ExchangeRound,
+    critical_temperature_or_none,
 )
 from atomate2.vampire.jobs import VampireMaker
 
@@ -281,6 +282,21 @@ def test_make_adds_the_critical_temperature(
     assert doc.critical_temperature == mock_vampire
     assert doc.vampire_settings == vampire_maker.settings
     assert isinstance(doc.vampire_output, VampireOutput)
+
+
+def test_scan_that_misses_the_transition_gives_no_critical_temperature():
+    still_ordered = [1.0, 0.95, 0.9, 0.85, 0.8]
+    zeros = [0.0] * len(still_ordered)
+    scan = VampireOutput(
+        temperature=[0, 10, 20, 30, 40],
+        magnetisation=still_ordered,
+        material_magnetisation=[still_ordered],
+        susceptibility_components=[zeros, zeros, zeros],
+        susceptibility=zeros,
+    )
+
+    with pytest.warns(UserWarning, match="does not bracket"):
+        assert critical_temperature_or_none(scan) is None
 
 
 @pytest.mark.parametrize(
