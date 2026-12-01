@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from pymatgen.core.structure import Structure
 
     from atomate2.common.flows.magnetism import MagneticOrderingsMaker
-    from atomate2.vampire.jobs.run_vampire import VampireMaker
+    from atomate2.vampire.jobs import VampireMaker
 
 
 __all__ = ["ExchangeMaker"]
@@ -82,8 +82,8 @@ class ExchangeMaker(Maker):
         Every supercell shape up to that size is included. The number of orderings
         grows about exponentially with it.
     vampire_maker : VampireMaker | None
-        If given, runs Vampire Monte-Carlo on the fitted model for the critical
-        temperature.
+        If given, runs a VAMPIRE Monte Carlo temperature scan on the fitted model for
+        the critical temperature.
     """
 
     name: str = "exchange"
@@ -143,7 +143,7 @@ class ExchangeMaker(Maker):
             vampire_job = self.vampire_maker.make(heisenberg_model)
             jobs.append(vampire_job)
             vampire_output = vampire_job.output
-            vampire_settings = self.vampire_maker.mc_settings
+            vampire_settings = self.vampire_maker.settings
 
         doc_job = build_exchange_doc(
             heisenberg_model,

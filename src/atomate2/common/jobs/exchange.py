@@ -32,9 +32,9 @@ if TYPE_CHECKING:
     from emmet.core.tasks import TaskDoc
     from pymatgen.analysis.magnetism.heisenberg import HeisenbergModel
     from pymatgen.core.structure import Structure
+    from pymatgen.io.vampire import MonteCarloSettings, VampireOutput
 
     from atomate2.common.schemas.exchange import StopReason
-    from atomate2.vampire.schemas.vampire_output import VampireOutput
 
     # One round's static calculations, as run_ordering_calculations outputs them.
     RoundCalculations: TypeAlias = list[tuple[TaskDoc, dict, str]]
@@ -359,7 +359,7 @@ def build_exchange_doc(
     stop_reason: StopReason | None = None,
     loop_limits: dict[str, float] | None = None,
     vampire_output: VampireOutput | None = None,
-    vampire_settings: dict | None = None,
+    vampire_settings: MonteCarloSettings | None = None,
 ) -> ExchangeDocument:
     """Assemble the final ExchangeDocument from a fitted model and optional Tc run.
 
@@ -376,9 +376,9 @@ def build_exchange_doc(
     loop_limits : dict[str, float] or None
         The limits of the convergence loop the fit ran with.
     vampire_output : VampireOutput or None
-        The Vampire Monte-Carlo result, if the critical-temperature step was run.
-    vampire_settings : dict or None
-        The Monte-Carlo settings of the VampireMaker, if Vampire was run.
+        The VAMPIRE temperature scan, if the critical-temperature step was run.
+    vampire_settings : MonteCarloSettings or None
+        The settings of that scan, if run.
 
     Returns
     -------

@@ -1,15 +1,13 @@
-"""Schemas for magnetic exchange (Heisenberg + Vampire) calculations."""
+"""Schemas for magnetic exchange (Heisenberg + VAMPIRE) calculations."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 from pymatgen.analysis.magnetism.heisenberg import HeisenbergModel
 from pymatgen.core.structure import Structure
-
-if TYPE_CHECKING:
-    from atomate2.vampire.schemas.vampire_output import VampireOutput
+from pymatgen.io.vampire import MonteCarloSettings, VampireOutput
 
 # Why the convergence loop ended: the fit met the tolerance, every candidate was
 # computed, or a round did not lower the leave-one-out error.
@@ -35,8 +33,10 @@ class ExchangeRound(BaseModel):
     ex_params: dict[str, float] = Field(
         description="Fitted J_ij in meV/muB^2 and 'E0' in eV per magnetic ion."
     )
-    residual: float = Field(
-        description="RMS fit residual in meV per magnetic ion."
+    residual_standard_error: float = Field(
+        description="Residual standard error of the fit in meV per magnetic ion, "
+        "sqrt(RSS / (n - p)) with RSS the sum of squared fit errors, n the orderings "
+        "and p the fitted parameters, E0 included; infinite for n = p."
     )
     leave_one_out_error: float = Field(
         description="RMS error of predicting each ordering's energy from a fit to all "
@@ -60,7 +60,7 @@ class ExchangeRound(BaseModel):
             added_atom_counts=added_atom_counts,
             total_orderings=len(heisenberg_model.structures),
             ex_params=heisenberg_model.ex_params,
-            residual=heisenberg_model.residual,
+            residual_standard_error=heisenberg_model.residual_standard_error,
             leave_one_out_error=heisenberg_model.leave_one_out_error,
         )
 
@@ -83,7 +83,7 @@ class ExchangeDocument(BaseModel):
     """Final document with fitted Heisenberg exchange parameters and Tc.
 
     This is the output of the ExchangeMaker workflow. The Heisenberg fields are
-    always populated; the Vampire fields are populated only if the Monte-Carlo
+    always populated; the VAMPIRE fields are populated only if the Monte Carlo
     critical-temperature step was run.
     """
 
@@ -105,18 +105,16 @@ class ExchangeDocument(BaseModel):
         None,
         description="The {cutoff, symprec} the HeisenbergMapper fitted the model with.",
     )
-    vampire_settings: dict | None = Field(
-        None,
-        description="Keyword arguments passed to the Vampire Monte-Carlo run (e.g. "
-        "mc_box_size, equil_timesteps, mc_timesteps), if run. Unset keys fall "
-        "back to the VampireCaller defaults.",
+    vampire_settings: MonteCarloSettings | None = Field(
+        None, description="Settings of the VAMPIRE Monte Carlo scan, if run."
     )
-    residual: float | None = Field(
+    residual_standard_error: float | None = Field(
         None,
-        description="Root-mean-square residual of the least-squares fit that "
-        "produced ex_params, in meV per magnetic ion. Only meaningful with many "
-        "more orderings than fitted parameters; otherwise the fit overfits and the "
-        "residual is low without the fit being good.",
+        description="Residual standard error of the fit that produced ex_params, in "
+        "meV per magnetic ion: sqrt(RSS / (n - p)) with RSS the sum of squared fit "
+        "errors, n the orderings and p the fitted parameters, E0 included. It "
+        "estimates the noise in the energies; infinite for n = p, where the fit is "
+        "exact.",
     )
     leave_one_out_error: float | None = Field(
         None,
@@ -152,12 +150,12 @@ class ExchangeDocument(BaseModel):
         "leave_one_out_tolerance and max_magnetic_sites, and the fixed "
         "max_cell_size and orderings_per_parameter.",
     )
-    critical_temp: float | None = Field(
-        None,
-        description="Critical (Curie/Neel) temperature in Kelvin from Vampire, if run.",
+    vampire_output: VampireOutput | None = Field(
+        None, description="Temperature scan of the VAMPIRE Monte Carlo run, if run."
     )
-    vampire_output: dict | None = Field(
-        None, description="Full VampireOutput as a serialized dict (as_dict()), if run."
+    critical_temperature: float | None = Field(
+        None,
+        description="Critical (Curie/Neel) temperature in Kelvin from VAMPIRE, if run.",
     )
 
     @classmethod
@@ -169,9 +167,9 @@ class ExchangeDocument(BaseModel):
         stop_reason: StopReason | None = None,
         loop_limits: dict[str, float] | None = None,
         vampire_output: VampireOutput | None = None,
-        vampire_settings: dict | None = None,
+        vampire_settings: MonteCarloSettings | None = None,
     ) -> ExchangeDocument:
-        """Construct an ExchangeDocument from a fitted model and optional Vampire run.
+        """Construct an ExchangeDocument from a fitted model and optional VAMPIRE run.
 
         Parameters
         ----------
@@ -186,9 +184,14 @@ class ExchangeDocument(BaseModel):
         loop_limits : dict[str, float] or None
             The limits of the convergence loop the fit ran with.
         vampire_output : VampireOutput or None
-            The Vampire Monte-Carlo result, if the critical-temperature step was run.
-        vampire_settings : dict or None
-            The keyword arguments the Vampire Monte-Carlo run was called with, if run.
+            The VAMPIRE temperature scan, if the critical-temperature step was run.
+        vampire_settings : MonteCarloSettings or None
+            The settings of that scan, if run.
+
+        Raises
+        ------
+        ValueError
+            If the VAMPIRE scan does not bracket the order-disorder transition.
         """
         return cls(
             formula=parent_structure.formula,
@@ -199,7 +202,7 @@ class ExchangeDocument(BaseModel):
                 "symprec": heisenberg_model.symprec,
             },
             vampire_settings=vampire_settings if vampire_output else None,
-            residual=heisenberg_model.residual,
+            residual_standard_error=heisenberg_model.residual_standard_error,
             leave_one_out_error=heisenberg_model.leave_one_out_error,
             ex_params=heisenberg_model.ex_params,
             ex_mat=heisenberg_model.ex_mat.to_dict(),
@@ -207,6 +210,8 @@ class ExchangeDocument(BaseModel):
             rounds=rounds,
             stop_reason=stop_reason,
             loop_limits=loop_limits,
-            critical_temp=vampire_output.critical_temp if vampire_output else None,
-            vampire_output=vampire_output.as_dict() if vampire_output else None,
+            vampire_output=vampire_output,
+            critical_temperature=(
+                vampire_output.critical_temperature if vampire_output else None
+            ),
         )

@@ -14,6 +14,7 @@ import pytest
 from emmet.core.tasks import OutputDoc, TaskDoc
 from jobflow import Maker, job, run_locally
 from pymatgen.core import Lattice, Structure
+from pymatgen.io.vampire import VampireOutput
 from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 
 from atomate2.common.flows.exchange import ExchangeMaker
@@ -31,6 +32,7 @@ from atomate2.common.schemas.exchange import (
     ExchangeFit,
     ExchangeRound,
 )
+from atomate2.vampire.jobs import VampireMaker
 
 LATTICE_CONSTANT = 4.0  # Angstrom
 MOMENT = 3.0  # muB on each Mn
@@ -175,7 +177,7 @@ def make_round(leave_one_out_error: float) -> ExchangeRound:
         added_atom_counts=[],
         total_orderings=0,
         ex_params={},
-        residual=0.0,
+        residual_standard_error=0.0,
         leave_one_out_error=leave_one_out_error,
     )
 
@@ -253,6 +255,28 @@ def test_make_fits_exchange_on_the_parent(parent, model_enumerator):
     assert doc.loop_limits["max_cell_size"] == MAX_CELL_SIZE
     assert doc.formula_pretty == "MnO"
     assert maker.heisenberg_settings == {"cutoff": CUTOFF}
+
+
+def test_make_adds_the_critical_temperature(
+    parent, model_enumerator, mock_vampire, tmp_path
+):
+    vampire_maker = VampireMaker()
+    maker = ExchangeMaker(
+        static_maker=ModelStaticMaker(),
+        heisenberg_settings={"cutoff": CUTOFF},
+        default_magmoms={"Mn": MOMENT},
+        vampire_maker=vampire_maker,
+    )
+    flow = maker.make(parent)
+
+    response = run_locally(
+        flow, root_dir=tmp_path, create_folders=True, ensure_success=True
+    )
+    doc = response[flow.output.uuid][1].output
+
+    assert doc.critical_temperature == mock_vampire
+    assert doc.vampire_settings == vampire_maker.settings
+    assert isinstance(doc.vampire_output, VampireOutput)
 
 
 @pytest.mark.parametrize(

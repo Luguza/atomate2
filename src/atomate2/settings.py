@@ -260,6 +260,11 @@ class Atomate2Settings(BaseSettings):
 
     PHEASY_CMD: str = Field("pheasy", description="The command to run pheasy.")
 
+    VAMPIRE_CMD: str = Field(
+        "vampire-serial",
+        description="The command to run VAMPIRE, e.g. 'srun -n 24 vampire-parallel'.",
+    )
+
     LAMMPS_CMD: str = Field("lmp", description="The command to run LAMMPS.")
 
     LAMMPS_MPICMD: str | None = Field(

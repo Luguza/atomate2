@@ -172,6 +172,41 @@ def symmetry_structure(test_dir, request):
     return loadfn(test_dir / "symmetry_structures" / f"{request.param}.json.gz")
 
 
+# A VAMPIRE output whose sublattice order drops fastest between 20 K and 30 K.
+MOCK_VAMPIRE_SCAN = """# temperature, mean magnetisation, one column per material
+0 0.01 1.00 1.00
+10 0.01 0.90 0.90
+20 0.01 0.80 0.80
+30 0.01 0.10 0.10
+40 0.01 0.05 0.05
+"""
+MOCK_VAMPIRE_CRITICAL_TEMPERATURE = 25.0
+
+
+@pytest.fixture
+def mock_vampire(monkeypatch) -> float:
+    """Replace the VAMPIRE binary: check its inputs, write MOCK_VAMPIRE_SCAN.
+
+    Returns the critical temperature that scan gives.
+    """
+    from pymatgen.io.vampire import (
+        MAIN_INPUT_FILE,
+        MATERIAL_FILE,
+        OUTPUT_FILE,
+        UNIT_CELL_FILE,
+    )
+
+    from atomate2.vampire import jobs as vampire_jobs
+
+    def fake_run_vampire() -> None:
+        for input_file in (MAIN_INPUT_FILE, MATERIAL_FILE, UNIT_CELL_FILE):
+            assert Path(input_file).is_file(), f"VAMPIRE input {input_file} missing"
+        Path(OUTPUT_FILE).write_text(MOCK_VAMPIRE_SCAN)
+
+    monkeypatch.setattr(vampire_jobs, "run_vampire", fake_run_vampire)
+    return MOCK_VAMPIRE_CRITICAL_TEMPERATURE
+
+
 def pytest_addoption(parser):
     parser.addoption(
         "--abinit-integration",

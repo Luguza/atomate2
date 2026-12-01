@@ -245,9 +245,6 @@ exclude_lines = [
 [tool.ruff]
 target-version = "py312"
 output-format = "concise"
-# vampire_caller.py is vendored verbatim from pymatgen (removed there in 2026.3.23);
-# exclude it from lint/format so it stays a faithful copy of the upstream source.
-extend-exclude = ["src/atomate2/vampire/vampire_caller.py"]
 
 [tool.ruff.lint]
 select = ["ALL"]
