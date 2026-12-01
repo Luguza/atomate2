@@ -41,7 +41,8 @@ E0 = -5.0  # eV per Mn
 J1 = -2.0  # meV/muB^2, nearest Mn-Mn bond
 J2 = 0.3  # meV/muB^2, second-nearest Mn-Mn bond
 PRIM_CUBIC_SPACE_GROUP = 221  # Pm-3m
-SETTINGS = {"cutoff": CUTOFF, "default_magmoms": {"Mn": MOMENT}}
+SETTINGS = {"cutoff": CUTOFF}
+DEFAULT_MAGMOMS = {"Mn": MOMENT}
 
 # Per ordering: the supercell and the spin sign of the Mn at lattice vector n.
 ORDERINGS = {
@@ -156,7 +157,9 @@ def test_enumerate_candidates_rejects_too_few_orderings(parent, monkeypatch):
     monkeypatch.setattr(exchange_jobs, "MagneticStructureEnumerator", FerromagnetOnly)
 
     with pytest.raises(ValueError, match="can fix only 1 of the 3 parameters"):
-        enumerate_candidates.original(parent, SETTINGS, max_magnetic_sites=8)
+        enumerate_candidates.original(
+            parent, SETTINGS, DEFAULT_MAGMOMS, max_magnetic_sites=8
+        )
 
 
 def test_select_orderings_prefers_the_smaller_supercell(parent):
@@ -166,7 +169,7 @@ def test_select_orderings_prefers_the_smaller_supercell(parent):
     known = [make_ordering(parent, *ORDERINGS["fm"])]
 
     selected, _remaining = select_orderings(
-        parent, [large_supercell, small_supercell], known, SETTINGS
+        parent, [large_supercell, small_supercell], known, SETTINGS, DEFAULT_MAGMOMS
     )
 
     assert selected[0] is small_supercell
@@ -203,6 +206,7 @@ def test_run_exchange_round_converges_on_exact_energies(parent, memory_jobstore)
         parent,
         ModelStaticMaker(),
         SETTINGS,
+        DEFAULT_MAGMOMS,
         leave_one_out_tolerance=1.0,
         candidates=make_orderings(parent),
         calculations=[],
@@ -224,6 +228,7 @@ def test_run_exchange_round_stops_when_candidates_run_out(parent, memory_jobstor
         parent,
         ModelStaticMaker(ferromagnetic_shift=0.01),
         SETTINGS,
+        DEFAULT_MAGMOMS,
         leave_one_out_tolerance=1.0,
         candidates=make_orderings(parent),
         calculations=[],
@@ -241,8 +246,8 @@ def test_run_exchange_round_stops_when_candidates_run_out(parent, memory_jobstor
 def test_make_fits_exchange_on_the_parent(parent, model_enumerator):
     maker = ExchangeMaker(
         static_maker=ModelStaticMaker(),
-        heisenberg_settings={"cutoff": CUTOFF},
-        default_magmoms={"Mn": MOMENT},
+        heisenberg_settings=SETTINGS,
+        default_magmoms=DEFAULT_MAGMOMS,
     )
     flow = maker.make(parent)
 
@@ -254,7 +259,6 @@ def test_make_fits_exchange_on_the_parent(parent, model_enumerator):
     assert doc.stop_reason == "converged"
     assert doc.loop_limits["max_cell_size"] == MAX_CELL_SIZE
     assert doc.formula_pretty == "MnO"
-    assert maker.heisenberg_settings == {"cutoff": CUTOFF}
 
 
 def test_make_adds_the_critical_temperature(
@@ -263,8 +267,8 @@ def test_make_adds_the_critical_temperature(
     vampire_maker = VampireMaker()
     maker = ExchangeMaker(
         static_maker=ModelStaticMaker(),
-        heisenberg_settings={"cutoff": CUTOFF},
-        default_magmoms={"Mn": MOMENT},
+        heisenberg_settings=SETTINGS,
+        default_magmoms=DEFAULT_MAGMOMS,
         vampire_maker=vampire_maker,
     )
     flow = maker.make(parent)
@@ -283,7 +287,6 @@ def test_make_adds_the_critical_temperature(
     ("settings", "message"),
     [
         ({"leave_one_out_tolerance": 0}, "must be positive"),
-        ({"heisenberg_settings": {"default_magmoms": {}}}, "not in heisenberg"),
         ({"default_magmoms": {"Fe": MOMENT}}, "no magnetic site"),
         ({"max_magnetic_sites": 0}, "more than max_magnetic_sites"),
     ],

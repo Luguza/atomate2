@@ -69,9 +69,10 @@ class ExchangeMaker(Maker):
         loop then fits on that ground state. If None, it fits on the input
         structure. Either is symmetrized to its paramagnetic space group first, at
         ``PARENT_SYMPREC``, which removes small distortions of the ordered phase.
-    heisenberg_settings : dict
-        Keyword arguments for pymatgen's HeisenbergMapper, e.g. ``cutoff`` in
-        Angstrom, which fixes the J's the fit targets.
+    heisenberg_settings : dict[str, float]
+        ``cutoff`` and ``symprec`` in Angstrom, passed to pymatgen's HeisenbergMapper
+        and ParentCell; unset keys take pymatgen's defaults. The cutoff fixes the J's
+        the fit targets.
     default_magmoms : dict[str, float] | None
         Initial moments (muB) of the elements that can carry a moment. If None,
         pymatgen's ``default_magmoms.yaml`` is used.
@@ -94,7 +95,7 @@ class ExchangeMaker(Maker):
         )
     )
     ground_state_maker: MagneticOrderingsMaker | None = None
-    heisenberg_settings: dict = field(default_factory=dict)
+    heisenberg_settings: dict[str, float] = field(default_factory=dict)
     default_magmoms: dict[str, float] | None = None
     leave_one_out_tolerance: float = 1.0
     max_magnetic_sites: int = 16
@@ -116,12 +117,11 @@ class ExchangeMaker(Maker):
         jobs.append(parent_job)
         parent = parent_job.output
 
-        heisenberg_settings = {
-            **self.heisenberg_settings,
-            "default_magmoms": self.default_magmoms,
-        }
         candidates_job = enumerate_candidates(
-            parent, heisenberg_settings, self.max_magnetic_sites
+            parent,
+            self.heisenberg_settings,
+            self.default_magmoms,
+            self.max_magnetic_sites,
         )
         jobs.append(candidates_job)
 
@@ -129,27 +129,26 @@ class ExchangeMaker(Maker):
         round_job = run_exchange_round(
             parent,
             self.static_maker,
-            heisenberg_settings,
+            self.heisenberg_settings,
+            self.default_magmoms,
             self.leave_one_out_tolerance,
             candidates=candidates_job.output,
             calculations=[],
             rounds=[],
         )
         jobs.append(round_job)
-        heisenberg_model = round_job.output.heisenberg_model
+        fit = round_job.output
 
         vampire_output = vampire_settings = None
         if self.vampire_maker is not None:
-            vampire_job = self.vampire_maker.make(heisenberg_model)
+            vampire_job = self.vampire_maker.make(fit.heisenberg_model)
             jobs.append(vampire_job)
             vampire_output = vampire_job.output
             vampire_settings = self.vampire_maker.settings
 
         doc_job = build_exchange_doc(
-            heisenberg_model,
+            fit,
             parent_structure=parent,
-            rounds=round_job.output.rounds,
-            stop_reason=round_job.output.stop_reason,
             loop_limits={
                 "leave_one_out_tolerance": self.leave_one_out_tolerance,
                 "max_magnetic_sites": self.max_magnetic_sites,
@@ -173,10 +172,5 @@ class ExchangeMaker(Maker):
             raise ValueError(
                 "leave_one_out_tolerance must be positive, got "
                 f"{self.leave_one_out_tolerance}."
-            )
-        if "default_magmoms" in self.heisenberg_settings:
-            raise ValueError(
-                "Set default_magmoms on the maker, not in heisenberg_settings: make "
-                "would overwrite it there."
             )
         check_magnetic_sites(structure, self.default_magmoms, self.max_magnetic_sites)
