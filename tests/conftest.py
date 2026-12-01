@@ -173,12 +173,12 @@ def symmetry_structure(test_dir, request):
 
 
 # A VAMPIRE output whose sublattice order drops fastest between 20 K and 30 K.
-MOCK_VAMPIRE_SCAN = """# temperature, mean magnetisation, one column per material
-0 0.01 1.00 1.00
-10 0.01 0.90 0.90
-20 0.01 0.80 0.80
-30 0.01 0.10 0.10
-40 0.01 0.05 0.05
+MOCK_VAMPIRE_SCAN = """# T, magnetisation, two materials, susceptibility x y z length
+0 0.01 1.00 1.00 0.1 0.1 0.1 0.1
+10 0.01 0.90 0.90 0.2 0.2 0.2 0.2
+20 0.01 0.80 0.80 0.5 0.5 0.5 0.5
+30 0.01 0.10 0.10 0.3 0.3 0.3 0.3
+40 0.01 0.05 0.05 0.2 0.2 0.2 0.2
 """
 MOCK_VAMPIRE_CRITICAL_TEMPERATURE = 25.0
 
