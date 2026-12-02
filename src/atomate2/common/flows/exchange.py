@@ -46,11 +46,12 @@ class ExchangeMaker(Maker):
     candidates cannot resolve every J within the cutoff, the flow raises before any
     static runs.
 
-    Besides ``leave_one_out_tolerance`` and ``max_magnetic_sites``, two fixed limits
-    shape the loop: supercells hold at most ``MAX_CELL_SIZE`` parent cells, and a
-    round selects at most ``ORDERINGS_PER_PARAMETER`` orderings per fitted
-    parameter. The output document records all four in ``loop_limits``, and in
-    ``stop_reason`` why the loop ended.
+    Besides ``leave_one_out_tolerance``, ``max_magnetic_sites`` and ``max_rounds``,
+    two fixed limits shape the loop: supercells hold at most ``MAX_CELL_SIZE`` parent
+    cells, and a round selects at most ``ORDERINGS_PER_PARAMETER`` orderings per
+    fitted parameter. The output document records all five in ``loop_limits``, and in
+    ``stop_reason`` why the loop ended. A failed static is left out of the fit; the
+    next round's selection picks the next best candidate.
 
     Convergence refers to the J's within the cutoff, which assumes the exchange
     beyond it is negligible. To check that, run again with a larger ``cutoff`` in
@@ -82,6 +83,9 @@ class ExchangeMaker(Maker):
         Most magnetic sites a supercell may hold for its orderings to be enumerated.
         Every supercell shape up to that size is included. The number of orderings
         grows about exponentially with it.
+    max_rounds : int
+        Most rounds of statics the loop runs; it stops unconverged after them. Bounds
+        the cost per material.
     vampire_maker : VampireMaker | None
         If given, runs a VAMPIRE Monte Carlo temperature scan on the fitted model for
         the critical temperature.
@@ -99,6 +103,7 @@ class ExchangeMaker(Maker):
     default_magmoms: dict[str, float] | None = None
     leave_one_out_tolerance: float = 1.0
     max_magnetic_sites: int = 16
+    max_rounds: int = 3
     vampire_maker: VampireMaker | None = None
 
     def make(self, structure: Structure) -> Flow:
@@ -132,6 +137,7 @@ class ExchangeMaker(Maker):
             self.heisenberg_settings,
             self.default_magmoms,
             self.leave_one_out_tolerance,
+            self.max_rounds,
             candidates=candidates_job.output,
             calculations=[],
             rounds=[],
@@ -152,6 +158,7 @@ class ExchangeMaker(Maker):
             loop_limits={
                 "leave_one_out_tolerance": self.leave_one_out_tolerance,
                 "max_magnetic_sites": self.max_magnetic_sites,
+                "max_rounds": self.max_rounds,
                 "max_cell_size": MAX_CELL_SIZE,
                 "orderings_per_parameter": ORDERINGS_PER_PARAMETER,
             },

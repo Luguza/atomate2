@@ -7,7 +7,7 @@ import warnings
 from typing import TYPE_CHECKING, TypeAlias
 
 import numpy as np
-from jobflow import Flow, Maker, Response, job
+from jobflow import Flow, Maker, OnMissing, Response, job
 from pymatgen.analysis.magnetism.analyzer import (
     CollinearMagneticStructureAnalyzer,
     MagneticStructureEnumerator,
@@ -34,8 +34,9 @@ if TYPE_CHECKING:
 
     from atomate2.common.schemas.exchange import StopReason
 
-    # One round's static calculations, as run_ordering_calculations outputs them.
-    RoundCalculations: TypeAlias = list[tuple[TaskDoc, dict, str]]
+    # One round's static calculations, as run_ordering_calculations outputs them;
+    # the task is None for a failed static.
+    RoundCalculations: TypeAlias = list[tuple[TaskDoc | None, dict, str]]
 
 # Limits of the loop; every ExchangeDocument records them in loop_limits.
 # Largest supercell, in parent cells, to enumerate; pymatgen keeps the orderings of
@@ -43,6 +44,8 @@ if TYPE_CHECKING:
 MAX_CELL_SIZE = 8
 # A round selects up to this many orderings per fitted parameter (E0 and the J's).
 ORDERINGS_PER_PARAMETER = 2
+# HeisenbergMapper needs energy differences, so at least two orderings.
+MIN_ORDERINGS_TO_FIT = 2
 
 # Ridge on X^T X, so log det is finite before the orderings fix every J.
 SELECTION_PRIOR = 1e-6
@@ -181,10 +184,13 @@ def collect_orderings(
     """Return the output structures, with their moments, and their total energies.
 
     Fitted on the output moments, a static that flipped spins or lost moment counts
-    as the state it converged to.
+    as the state it converged to. A failed static, resolved to None, is left out.
     """
     tasks = [
-        task for round_tasks in calculations for task, _metadata, _uuid in round_tasks
+        task
+        for round_tasks in calculations
+        for task, _metadata, _uuid in round_tasks
+        if task is not None
     ]
     return [task.structure for task in tasks], [task.output.energy for task in tasks]
 
@@ -271,17 +277,25 @@ def run_exchange_round(
     heisenberg_settings: dict[str, float],
     default_magmoms: dict[str, float] | None,
     leave_one_out_tolerance: float,
+    max_rounds: int,
     candidates: list[Structure],
     calculations: list[RoundCalculations],
     rounds: list[ExchangeRound],
 ) -> Response | ExchangeFit:
-    """Fit the orderings so far on `structure`; return the fit or queue a new round."""
+    """Fit the orderings so far on `structure`; return the fit or queue a new round.
+
+    Stops unconverged after `max_rounds` rounds. A failed static of a round is left
+    out of the fit.
+    """
     known_structures: list[Structure] = []
     model: HeisenbergModel | None = None
     if calculations:
         known_structures, energies = collect_orderings(calculations)
-        # Not caught: pymatgen raises only for fewer than 2 distinct orderings or no
-        # J at all, and the first round selects at least one ordering per parameter.
+        if len(known_structures) < MIN_ORDERINGS_TO_FIT:
+            raise ValueError(
+                f"Only {len(known_structures)} static(s) succeeded, too few to fit "
+                "the exchange; see the failed statics of this flow."
+            )
         mapper = HeisenbergMapper(
             known_structures,
             energies,
@@ -291,7 +305,9 @@ def run_exchange_round(
         )
         model = mapper.get_heisenberg_model()
         added_atom_counts = [
-            len(task.structure) for task, _metadata, _uuid in calculations[-1]
+            len(task.structure)
+            for task, _metadata, _uuid in calculations[-1]
+            if task is not None
         ]
         rounds = [*rounds, ExchangeRound.from_model(model, added_atom_counts)]
 
@@ -307,6 +323,10 @@ def run_exchange_round(
             )
         if leave_one_out_error_stalled(rounds):
             return stop_unconverged(model, rounds, "stalled", leave_one_out_tolerance)
+        if len(rounds) >= max_rounds:
+            return stop_unconverged(
+                model, rounds, "max_rounds", leave_one_out_tolerance
+            )
 
     selected, remaining = select_orderings(
         structure, candidates, known_structures, heisenberg_settings, default_magmoms
@@ -331,10 +351,13 @@ def run_exchange_round(
         heisenberg_settings,
         default_magmoms,
         leave_one_out_tolerance,
+        max_rounds,
         candidates=remaining,
         calculations=[*calculations, statics_job.output],
         rounds=rounds,
     )
+    # A failed static then resolves to None instead of stopping the flow.
+    next_round_job.config.on_missing_references = OnMissing.NONE
     return Response(
         replace=Flow([statics_job, next_round_job], output=next_round_job.output)
     )

@@ -44,6 +44,7 @@ J2 = 0.3  # meV/muB^2, second-nearest Mn-Mn bond
 PRIM_CUBIC_SPACE_GROUP = 221  # Pm-3m
 SETTINGS = {"cutoff": CUTOFF}
 DEFAULT_MAGMOMS = {"Mn": MOMENT}
+MAX_ROUNDS = 3
 
 # Per ordering: the supercell and the spin sign of the Mn at lattice vector n.
 ORDERINGS = {
@@ -108,6 +109,25 @@ class ModelStaticMaker(Maker):
         return TaskDoc(
             structure=structure,
             output=OutputDoc(energy=energy, structure=structure),
+            dir_name="model",
+            calcs_reversed=[],
+        )
+
+
+@dataclass
+class FailingModelStaticMaker(Maker):
+    """Like ModelStaticMaker, but fails for supercells of `failing_atom_count` atoms."""
+
+    name: str = "failing model static"
+    failing_atom_count: int = 16
+
+    @job
+    def make(self, structure: Structure) -> TaskDoc:
+        if len(structure) == self.failing_atom_count:
+            raise RuntimeError("SCF did not converge")
+        return TaskDoc(
+            structure=structure,
+            output=OutputDoc(energy=model_energy(structure), structure=structure),
             dir_name="model",
             calcs_reversed=[],
         )
@@ -209,6 +229,7 @@ def test_run_exchange_round_converges_on_exact_energies(parent, memory_jobstore)
         SETTINGS,
         DEFAULT_MAGMOMS,
         leave_one_out_tolerance=1.0,
+        max_rounds=MAX_ROUNDS,
         candidates=make_orderings(parent),
         calculations=[],
         rounds=[],
@@ -231,6 +252,7 @@ def test_run_exchange_round_stops_when_candidates_run_out(parent, memory_jobstor
         SETTINGS,
         DEFAULT_MAGMOMS,
         leave_one_out_tolerance=1.0,
+        max_rounds=MAX_ROUNDS,
         candidates=make_orderings(parent),
         calculations=[],
         rounds=[],
@@ -242,6 +264,64 @@ def test_run_exchange_round_stops_when_candidates_run_out(parent, memory_jobstor
 
     assert fit.stop_reason == "candidates_exhausted"
     assert fit.rounds[-1].leave_one_out_error > 1.0
+
+
+def test_run_exchange_round_stops_after_max_rounds(parent, memory_jobstore):
+    round_job = run_exchange_round(
+        parent,
+        ModelStaticMaker(ferromagnetic_shift=0.01),
+        SETTINGS,
+        DEFAULT_MAGMOMS,
+        leave_one_out_tolerance=1.0,
+        max_rounds=1,
+        candidates=make_orderings(parent),
+        calculations=[],
+        rounds=[],
+    )
+
+    with pytest.warns(UserWarning, match="max_rounds"):
+        run_locally(round_job, store=memory_jobstore, ensure_success=True)
+    fit = round_job.output.resolve(memory_jobstore)
+
+    assert fit.stop_reason == "max_rounds"
+    assert len(fit.rounds) == 1
+
+
+def test_run_exchange_round_fits_without_a_failed_static(parent, memory_jobstore):
+    round_job = run_exchange_round(
+        parent,
+        FailingModelStaticMaker(),
+        SETTINGS,
+        DEFAULT_MAGMOMS,
+        leave_one_out_tolerance=1.0,
+        max_rounds=MAX_ROUNDS,
+        candidates=make_orderings(parent),
+        calculations=[],
+        rounds=[],
+    )
+
+    with pytest.warns(UserWarning, match="candidates_exhausted"):
+        run_locally(round_job, store=memory_jobstore)
+    fit = round_job.output.resolve(memory_jobstore)
+
+    assert sorted(fit.rounds[0].added_atom_counts) == [2, 4, 8]
+    assert fit.rounds[0].total_orderings == 3
+
+
+def test_run_exchange_round_rejects_too_few_successful_statics(parent):
+    failed_static = (None, {}, "uuid")
+    with pytest.raises(ValueError, match="too few to fit"):
+        run_exchange_round.original(
+            parent,
+            ModelStaticMaker(),
+            SETTINGS,
+            DEFAULT_MAGMOMS,
+            1.0,
+            MAX_ROUNDS,
+            candidates=[],
+            calculations=[[failed_static, failed_static]],
+            rounds=[],
+        )
 
 
 def test_make_fits_exchange_on_the_parent(parent, model_enumerator):
@@ -259,6 +339,7 @@ def test_make_fits_exchange_on_the_parent(parent, model_enumerator):
     assert_recovers_exchange(doc.ex_params)
     assert doc.stop_reason == "converged"
     assert doc.loop_limits["max_cell_size"] == MAX_CELL_SIZE
+    assert doc.loop_limits["max_rounds"] == maker.max_rounds
     assert doc.formula_pretty == "MnO"
 
 

@@ -11,8 +11,9 @@ from pymatgen.core.structure import Structure
 from pymatgen.io.vampire import MonteCarloSettings, VampireOutput
 
 # Why the convergence loop ended: the fit met the tolerance, every candidate was
-# computed, or a round did not lower the leave-one-out error.
-StopReason = Literal["converged", "candidates_exhausted", "stalled"]
+# computed, a round did not lower the leave-one-out error, or the loop ran its
+# maximum number of rounds.
+StopReason = Literal["converged", "candidates_exhausted", "stalled", "max_rounds"]
 
 # Pydantic config that writes an infinite float as `Infinity` in JSON, not `null`,
 # so it reloads as a float.
@@ -129,7 +130,7 @@ class ExchangeDocument(BaseModel):
     )
     loop_limits: dict[str, float] = Field(
         description="The limits of the convergence loop the fit ran with: the maker's "
-        "leave_one_out_tolerance and max_magnetic_sites, and the fixed "
+        "leave_one_out_tolerance, max_magnetic_sites and max_rounds, and the fixed "
         "max_cell_size and orderings_per_parameter.",
     )
     vampire_settings: MonteCarloSettings | None = Field(
