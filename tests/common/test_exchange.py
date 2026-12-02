@@ -285,17 +285,18 @@ def test_make_adds_the_critical_temperature(
 
 
 def test_scan_that_misses_the_transition_gives_no_critical_temperature():
-    still_ordered = [1.0, 0.95, 0.9, 0.85, 0.8]
-    zeros = [0.0] * len(still_ordered)
+    rising_specific_heat = [1.0, 1.5, 2.0, 2.5, 3.0]
+    zeros = [0.0] * len(rising_specific_heat)
     scan = VampireOutput(
         temperature=[0, 10, 20, 30, 40],
-        magnetisation=still_ordered,
-        material_magnetisation=[still_ordered],
+        magnetisation=zeros,
+        material_magnetisation=[zeros],
         susceptibility_components=[zeros, zeros, zeros],
         susceptibility=zeros,
+        specific_heat=rising_specific_heat,
     )
 
-    with pytest.warns(UserWarning, match="does not bracket"):
+    with pytest.warns(UserWarning, match="edge of the scan"):
         assert critical_temperature_or_none(scan) is None
 
 

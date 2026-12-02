@@ -172,15 +172,15 @@ def symmetry_structure(test_dir, request):
     return loadfn(test_dir / "symmetry_structures" / f"{request.param}.json.gz")
 
 
-# A VAMPIRE output whose sublattice order drops fastest between 20 K and 30 K.
-MOCK_VAMPIRE_SCAN = """# T, magnetisation, two materials, susceptibility x y z length
-0 0.01 1.00 1.00 0.1 0.1 0.1 0.1
-10 0.01 0.90 0.90 0.2 0.2 0.2 0.2
-20 0.01 0.80 0.80 0.5 0.5 0.5 0.5
-30 0.01 0.10 0.10 0.3 0.3 0.3 0.3
-40 0.01 0.05 0.05 0.2 0.2 0.2 0.2
+# A VAMPIRE output whose specific heat peaks at 20 K.
+MOCK_VAMPIRE_SCAN = """# T, magnetisation, two materials, susceptibility x y z length, C
+0 0.01 1.00 1.00 0.1 0.1 0.1 0.1 0.5
+10 0.01 0.90 0.90 0.2 0.2 0.2 0.2 1.0
+20 0.01 0.80 0.80 0.5 0.5 0.5 0.5 3.0
+30 0.01 0.10 0.10 0.3 0.3 0.3 0.3 1.5
+40 0.01 0.05 0.05 0.2 0.2 0.2 0.2 0.8
 """
-MOCK_VAMPIRE_CRITICAL_TEMPERATURE = 25.0
+MOCK_VAMPIRE_CRITICAL_TEMPERATURE = 20.0
 
 
 @pytest.fixture
