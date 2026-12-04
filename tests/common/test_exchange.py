@@ -133,6 +133,22 @@ class FailingModelStaticMaker(Maker):
         )
 
 
+@dataclass
+class ModelRelaxMaker(Maker):
+    """Stands in for a DFT relaxation: returns the structure unchanged."""
+
+    name: str = "model relax"
+
+    @job
+    def make(self, structure: Structure) -> TaskDoc:
+        return TaskDoc(
+            structure=structure,
+            output=OutputDoc(energy=model_energy(structure), structure=structure),
+            dir_name="model",
+            calcs_reversed=[],
+        )
+
+
 class ModelEnumerator:
     """Stands in for MagneticStructureEnumerator, which needs enumlib."""
 
@@ -341,6 +357,28 @@ def test_make_fits_exchange_on_the_parent(parent, model_enumerator):
     assert doc.loop_limits["max_cell_size"] == MAX_CELL_SIZE
     assert doc.loop_limits["max_rounds"] == maker.max_rounds
     assert doc.formula_pretty == "MnO"
+
+
+def test_make_relaxes_ferromagnetic_before_the_fit(parent, model_enumerator):
+    flow = ExchangeMaker(
+        static_maker=ModelStaticMaker(),
+        relax_maker=ModelRelaxMaker(),
+        heisenberg_settings=SETTINGS,
+        default_magmoms=DEFAULT_MAGMOMS,
+    ).make(parent)
+    relax = flow.jobs[0]
+
+    response = run_locally(flow, create_folders=False, ensure_success=True)
+    relaxed = response[relax.uuid][1].output.structure
+    doc = response[flow.output.uuid][1].output
+
+    mn_moments = [
+        moment
+        for site, moment in zip(relaxed, relaxed.site_properties["magmom"], strict=True)
+        if site.specie.symbol == "Mn"
+    ]
+    assert mn_moments == [MOMENT]
+    assert_recovers_exchange(doc.ex_params)
 
 
 def test_make_adds_the_critical_temperature(

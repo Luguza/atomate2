@@ -13,6 +13,7 @@ from atomate2.common.jobs.exchange import (
     build_exchange_doc,
     check_magnetic_sites,
     enumerate_candidates,
+    magnetic_analyzer,
     run_exchange_round,
     symmetrize_to_paramagnetic_parent,
 )
@@ -23,7 +24,6 @@ if TYPE_CHECKING:
     from jobflow import Job
     from pymatgen.core.structure import Structure
 
-    from atomate2.common.flows.magnetism import MagneticOrderingsMaker
     from atomate2.vampire.jobs import VampireMaker
 
 
@@ -65,11 +65,12 @@ class ExchangeMaker(Maker):
         Name of the flows produced by this Maker.
     static_maker : Maker
         Maker for the static calculation of each ordering. VASP is the default.
-    ground_state_maker : MagneticOrderingsMaker | None
-        If given, runs first to find the magnetic ground state with relaxations; the
-        loop then fits on that ground state. If None, it fits on the input
-        structure. Either is symmetrized to its paramagnetic space group first, at
-        ``PARENT_SYMPREC``, which removes small distortions of the ordered phase.
+    relax_maker : Maker | None
+        If given, relaxes the input structure first, ferromagnetic with
+        ``default_magmoms``; the loop then fits on the relaxed geometry. If None, it
+        fits on the input structure. Either is symmetrized to its paramagnetic space
+        group first, at ``PARENT_SYMPREC``, which removes small distortions of the
+        ordered phase.
     heisenberg_settings : dict[str, float]
         ``cutoff`` and ``symprec`` in Angstrom, passed to pymatgen's HeisenbergMapper
         and ParentCell; unset keys take pymatgen's defaults. The cutoff fixes the J's
@@ -98,7 +99,7 @@ class ExchangeMaker(Maker):
             input_set_generator=StaticSetGenerator(user_incar_settings={"EDIFF": 1e-7})
         )
     )
-    ground_state_maker: MagneticOrderingsMaker | None = None
+    relax_maker: Maker | None = None
     heisenberg_settings: dict[str, float] = field(default_factory=dict)
     default_magmoms: dict[str, float] | None = None
     leave_one_out_tolerance: float = 1.0
@@ -114,10 +115,13 @@ class ExchangeMaker(Maker):
         jobs: list[Job | Flow] = []
 
         geometry = structure
-        if self.ground_state_maker is not None:
-            search_flow = self.ground_state_maker.make(structure)
-            jobs.append(search_flow)
-            geometry = search_flow.output.ground_state_structure
+        if self.relax_maker is not None:
+            # Ferromagnetic order keeps the paramagnetic space group, so the relaxed
+            # geometry has no ordered-phase distortion.
+            ferromagnetic = magnetic_analyzer(structure, self.default_magmoms).structure
+            relax = self.relax_maker.make(ferromagnetic)
+            jobs.append(relax)
+            geometry = relax.output.structure
         parent_job = symmetrize_to_paramagnetic_parent(geometry)
         jobs.append(parent_job)
         parent = parent_job.output
