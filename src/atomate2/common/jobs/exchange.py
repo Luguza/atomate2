@@ -49,6 +49,9 @@ MIN_ORDERINGS_TO_FIT = 2
 
 # Ridge on X^T X, so log det is finite before the orderings fix every J.
 SELECTION_PRIOR = 1e-6
+# A static's cost grows as (parent cells in its supercell) ** this: between 1 (FFTs at
+# fixed k-point density) and 2 (orthogonalization); about 1.5 measured on 384 statics.
+COST_EXPONENT = 1.5
 # Loose enough to undo the small distortion an ordered phase leaves in the geometry.
 PARENT_SYMPREC = 0.1  # Angstrom
 
@@ -230,10 +233,11 @@ def select_orderings(
     heisenberg_settings: dict[str, float],
     default_magmoms: dict[str, float] | None,
 ) -> tuple[list[Structure], list[Structure]]:
-    """Pick the candidates that add the most information per atom to the fit.
+    """Pick the candidates that add the most information per compute cost to the fit.
 
-    Greedy D-optimal design: each pick maximizes the gain in log det(X^T X) per
-    parent cell in its supercell. Returns the selected and the remaining candidates.
+    Greedy D-optimal design: each pick maximizes the gain in log det(X^T X) divided
+    by its cost, the parent cells in its supercell to the COST_EXPONENT. Returns the
+    selected and the remaining candidates.
     """
     rows = design_matrix(
         structure,
@@ -246,7 +250,9 @@ def select_orderings(
     information = known_rows.T @ known_rows + SELECTION_PRIOR * np.identity(
         num_parameters
     )
-    parent_cells = [len(candidate) / len(structure) for candidate in candidates]
+    costs = [
+        (len(candidate) / len(structure)) ** COST_EXPONENT for candidate in candidates
+    ]
 
     remaining = list(range(len(candidates)))
     selected: list[int] = []
@@ -259,7 +265,7 @@ def select_orderings(
         inverse_information = np.linalg.inv(information)
         scores = [
             np.log1p(candidate_rows[i] @ inverse_information @ candidate_rows[i])
-            / parent_cells[i]
+            / costs[i]
             for i in remaining
         ]
         best = int(np.argmax(scores))

@@ -38,7 +38,7 @@ class ExchangeMaker(Maker):
     supercells of up to ``max_magnetic_sites``, and fits a classical Heisenberg
     Hamiltonian to their static energies with pymatgen's ``HeisenbergMapper``. Each
     round runs statics only for the orderings that add the most information to the
-    fit per atom (D-optimal design), until every J within the cutoff is resolved
+    fit per compute cost (D-optimal design), until every J within the cutoff is resolved
     and the fit's leave-one-out error is at most ``leave_one_out_tolerance``. It
     also stops when the candidates run out, or when a round does not lower the
     leave-one-out error: then more orderings do not help, and the cutoff or the
