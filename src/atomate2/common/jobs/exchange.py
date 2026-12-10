@@ -245,7 +245,8 @@ def select_orderings(
     The batch starts with `first`, if given, and grows by greedy D-optimal design on the
     J's within `shells`: each pick maximizes the gain in log det(X^T X) divided by its
     cost, the parent cells in its supercell to the COST_EXPONENT. It stops when the
-    orderings reach orderings_per_parameter per parameter and can resolve every J.
+    orderings reach orderings_per_parameter per parameter and can resolve every J, but
+    a batch that is not empty holds at least one ordering per parameter.
     """
     rows = design_matrix(parent, [*known, *candidates], shells, maker)
     known_rows, candidate_rows = np.split(rows, [len(known)])
@@ -256,6 +257,9 @@ def select_orderings(
     costs = [(len(c) / len(parent)) ** COST_EXPONENT for c in candidates]
 
     selected = [candidates.index(first)] if first is not None else []
+    if selected or batch_size > 0:
+        # Each round waits in the queue, so a round with few statics wastes time.
+        batch_size = max(batch_size, parameters)
     remaining = [i for i in range(len(candidates)) if i not in selected]
     information = SELECTION_PRIOR * np.identity(parameters) + known_rows.T @ known_rows
     for i in selected:
