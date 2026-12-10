@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 import warnings
-from collections import defaultdict
 from fractions import Fraction
 from typing import TYPE_CHECKING, TypeAlias
 
@@ -14,13 +13,8 @@ from pymatgen.analysis.magnetism.analyzer import (
     CollinearMagneticStructureAnalyzer,
     MagneticStructureEnumerator,
 )
-from pymatgen.analysis.magnetism.heisenberg import (
-    ComputedOrdering,
-    HeisenbergMapper,
-    ParentCell,
-)
+from pymatgen.analysis.magnetism.heisenberg import HeisenbergMapper, ParentCell
 from pymatgen.io.vasp.inputs import Kpoints
-from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 
 from atomate2.common.schemas.exchange import (
     CandidatePool,
@@ -38,14 +32,12 @@ if TYPE_CHECKING:
     from atomate2.common.flows.exchange import BaseExchangeMaker
     from atomate2.common.schemas.exchange import StepDecision, StopReason
 
-    # One round's statics, as run_batch_statics outputs them; None for a failed one.
+    # One round's static outputs, as queue_round passes them; None for a failed one.
     BatchCalculations: TypeAlias = list[TaskDoc | None]
 
 # Largest supercell, in parent cells, to enumerate; pymatgen keeps the orderings of
 # the smaller cells anyway, so larger ones only cost enumeration time.
 MAX_CELL_SIZE = 8
-# Loose enough to undo the small distortion an ordered phase leaves in the geometry.
-PARENT_SYMPREC = 0.1  # Angstrom
 
 # The parent mesh may be this many times denser per axis than the density mesh, so
 # more supercells fold it onto themselves.
@@ -59,32 +51,15 @@ SELECTION_PRIOR = 1e-6
 # fixed k-point density) and 2 (orthogonalization); about 1.5 measured on 384 statics.
 COST_EXPONENT = 1.5
 
-# An ordering is stable if every moment is within this factor of its sublattice's mean
-# moment in the lowest ordering; a static whose moments drifted corrupts the fit.
+# The fit leaves out an ordering with a moment beyond this factor of its sublattice's
+# mean moment in the lowest ordering; a static whose moments drifted corrupts the fit.
 MAX_MOMENT_RATIO = 1.15
 # The standard error an exact fit's zero error counts as, in meV/muB^2, so that equal
 # J's of two exact fits count as unchanged.
 SMALLEST_STANDARD_ERROR = 1e-6
-MEV_PER_EV = 1000.0
 
 
 # --- Parent and candidates -----------------------------------------------------------
-
-
-@job(name="symmetrize to paramagnetic parent")
-def symmetrize_to_paramagnetic_parent(structure: Structure) -> Structure:
-    """Return `structure` without moments, symmetrized to its paramagnetic cell.
-
-    Experimental and relaxed geometries often keep a small distortion of the ordered
-    phase, which would split the magnetic sublattices and change the targeted J's.
-    """
-    structure = structure.copy()
-    # Moments, as site property or species spin, would lower the symmetry.
-    if "magmom" in structure.site_properties:
-        structure.remove_site_property("magmom")
-    structure.remove_spin()
-    analyzer = SpacegroupAnalyzer(structure, symprec=PARENT_SYMPREC)
-    return analyzer.get_primitive_standard_structure()
 
 
 def magnetic_analyzer(
@@ -120,14 +95,6 @@ def check_magnetic_sites(
             "not even its own orderings are enumerated. Raise max_magnetic_sites."
         )
     return magnetic_sites
-
-
-def magnetic_species(
-    structure: Structure, default_magmoms: dict[str, float] | None
-) -> set[str]:
-    """Return the elements of `structure` with a moment under `default_magmoms`."""
-    analyzer = magnetic_analyzer(structure, default_magmoms)
-    return {species.symbol for species in analyzer.types_of_magnetic_species}
 
 
 @job(name="prepare candidate orderings")
@@ -259,16 +226,10 @@ def design_matrix(
     Every J within `shells` gets a column, shortest first, also those no ordering
     resolves yet. Signs, because the moments are unknown before the static.
     """
-    species = magnetic_species(parent, maker.default_magmoms)
+    analyzer = magnetic_analyzer(parent, maker.default_magmoms)
+    species = {species.symbol for species in analyzer.types_of_magnetic_species}
     cell = ParentCell(parent, species, shells=shells, symprec=maker.heisenberg_symprec)
-    rows = []
-    for ordering in orderings:
-        # The energy is unused: only the spin products are read.
-        computed = ComputedOrdering(
-            ordering, 0.0, cell, default_magmoms=maker.default_magmoms
-        )
-        rows.append([1.0, *computed.spin_products(signs_only=True).values()])
-    return np.array(rows)
+    return cell.design_matrix(orderings, maker.default_magmoms)
 
 
 def select_orderings(
@@ -338,21 +299,21 @@ def run_shell_round(
         batch, remaining = select_orderings(parent, candidates, [], None, shells, maker)
         return queue_round(maker, parent, pool, batch, remaining, [], [], step)
 
-    structures, energies = stable_orderings(
-        *collect_orderings(calculations), parent, maker
-    )
-    previous = fit_exchange(structures, energies, parent, previous_shells, maker)
-    current = fit_exchange(structures, energies, parent, shells, maker)
-    lowest = predicted_lowest_candidate(
-        current, structures, candidates, parent, shells, maker
-    )
-    dropped = dropped_exchange(current)
-    fit_quality = cross_validated_r_squared(current)
+    structures, energies = collect_orderings(calculations)
+    previous = fit_exchange(
+        structures, energies, parent, previous_shells, maker
+    ).get_heisenberg_model()
+    mapper = fit_exchange(structures, energies, parent, shells, maker)
+    current = mapper.get_heisenberg_model()
+    stable = mapper.structures
+    lowest = predicted_lowest_candidate(mapper, candidates)
+    dropped = current.dropped_exchange
+    fit_quality = current.cross_validated_r_squared
     shift = largest_exchange_shift(previous, current)
     needed = maker.orderings_per_parameter * (len(current.dists) + 1)
     decision = judge_round(
         maker,
-        too_few_orderings=len(structures) < needed,
+        too_few_orderings=len(stable) < needed,
         dropped=bool(dropped),
         cross_validated_r_squared=fit_quality,
         exchange_shift=shift,
@@ -363,7 +324,7 @@ def run_shell_round(
         ShellRound(
             shells=shells,
             added_atom_counts=[len(t.structure) for t in calculations[-1] if t],
-            stable_orderings=len(structures),
+            stable_orderings=len(stable),
             dropped_exchange=dropped,
             cross_validated_r_squared=fit_quality,
             exchange_shift=shift,
@@ -384,7 +345,7 @@ def run_shell_round(
 
     # Empty after "next_shell" if the orderings so far already resolve the next step.
     batch, remaining = select_orderings(
-        parent, candidates, structures, lowest, pool.shell_steps[step], maker
+        parent, candidates, stable, lowest, pool.shell_steps[step], maker
     )
     if not batch and decision == "more_orderings":
         return stop_loop(final, final_shells, rounds, "candidates_exhausted")
@@ -427,42 +388,30 @@ def queue_round(
     rounds: list[ShellRound],
     step: int,
 ) -> Response:
-    """Return a Response that replaces this job with the batch's statics and a check."""
-    statics = run_batch_statics(
-        maker, parent, batch, pool.parent_kpoint_mesh, len(rounds) + 1
-    )
+    """Return a Response that replaces this job with the batch's statics and a check.
+
+    Each static samples the parent mesh in its own supercell.
+    """
+    statics = []
+    for number, ordering in enumerate(batch, start=1):
+        # Row i: the parent's b_i / mesh_i in the supercell's reciprocal basis, which
+        # is column i of M divided by mesh_i.
+        kpoint_basis = (supercell_matrix(ordering, parent) / pool.parent_kpoint_mesh).T
+        static = maker.make_static(ordering, kpoint_basis)
+        static.append_name(f" {number}/{len(batch)} (round {len(rounds) + 1})")
+        statics.append(static)
     check = run_shell_round(
         maker,
         parent,
         pool,
         remaining,
-        [*calculations, statics.output],
+        [*calculations, [static.output for static in statics]],
         rounds,
         step,
     )
     # A failed static then resolves to None instead of stopping the flow.
     check.config.on_missing_references = OnMissing.NONE
-    return Response(replace=Flow([statics, check], output=check.output))
-
-
-@job(name="run ordering statics")
-def run_batch_statics(
-    maker: BaseExchangeMaker,
-    parent: Structure,
-    orderings: list[Structure],
-    parent_kpoint_mesh: tuple[int, int, int],
-    round_number: int,
-) -> Response:
-    """Replace this job with one static per ordering, each on the parent mesh."""
-    statics = []
-    for number, ordering in enumerate(orderings, start=1):
-        # Row i: the parent's b_i / mesh_i in the supercell's reciprocal basis, which
-        # is column i of M divided by mesh_i.
-        kpoint_basis = (supercell_matrix(ordering, parent) / parent_kpoint_mesh).T
-        static = maker.make_static(ordering, kpoint_basis)
-        static.append_name(f" {number}/{len(orderings)} (round {round_number})")
-        statics.append(static)
-    return Response(replace=Flow(statics, output=[s.output for s in statics]))
+    return Response(replace=Flow([*statics, check], output=check.output))
 
 
 def collect_orderings(
@@ -491,7 +440,6 @@ def stop_loop(
     return ExchangeFit(
         heisenberg_model=model,
         shells=shells,
-        exchange_standard_errors=exchange_standard_errors(model),
         rounds=rounds,
         stop_reason=reason,
     )
@@ -500,92 +448,26 @@ def stop_loop(
 # --- Fitting and its measures --------------------------------------------------------
 
 
-def stable_orderings(
-    structures: list[Structure],
-    energies: list[float],
-    parent: Structure,
-    maker: BaseExchangeMaker,
-) -> tuple[list[Structure], list[float]]:
-    """Return the orderings whose moments stayed near those of the lowest ordering.
-
-    An ordering is stable if every moment is within MAX_MOMENT_RATIO of its
-    sublattice's mean moment in the lowest ordering.
-    """
-    species = magnetic_species(parent, maker.default_magmoms)
-    cell = ParentCell(parent, species, symprec=maker.heisenberg_symprec)
-    orderings = [
-        ComputedOrdering(structure, energy, cell, default_magmoms=maker.default_magmoms)
-        for structure, energy in zip(structures, energies, strict=True)
-    ]
-
-    def moments(ordering: ComputedOrdering) -> list[tuple[int, float]]:
-        magmoms = ordering.ideal_magnetic_structure.site_properties["magmom"]
-        return list(zip(ordering.sublattice_ids, np.abs(magmoms), strict=True))
-
-    lowest = min(orderings, key=lambda ordering: ordering.energy_per_magnetic_ion)
-    lowest_moments: defaultdict[int, list[float]] = defaultdict(list)
-    for sublattice, moment in moments(lowest):
-        lowest_moments[sublattice].append(moment)
-    reference = {sub: float(np.mean(m)) for sub, m in lowest_moments.items()}
-
-    stable = [
-        ordering
-        for ordering in orderings
-        if all(
-            1 / MAX_MOMENT_RATIO <= moment / reference[sub] <= MAX_MOMENT_RATIO
-            for sub, moment in moments(ordering)
-        )
-    ]
-    return [o.structure for o in stable], [o.energy for o in stable]
-
-
 def fit_exchange(
     structures: list[Structure],
     energies: list[float],
     parent: Structure,
     shells: int,
     maker: BaseExchangeMaker,
-) -> HeisenbergModel:
-    """Return the Heisenberg model with `shells` fitted to the orderings."""
+) -> HeisenbergMapper:
+    """Return the Heisenberg mapper with `shells` of the stable orderings."""
     with warnings.catch_warnings():
-        # A dropped J is reported by dropped_exchange and handled by the loop.
+        # The loop reads a dropped J from the model's dropped_exchange.
         warnings.filterwarnings("ignore", "The orderings cannot separate")
-        mapper = HeisenbergMapper(
+        return HeisenbergMapper(
             structures,
             energies,
             parent,
             shells=shells,
             symprec=maker.heisenberg_symprec,
             default_magmoms=maker.default_magmoms,
+            max_moment_ratio=MAX_MOMENT_RATIO,
         )
-        return mapper.get_heisenberg_model()
-
-
-def dropped_exchange(model: HeisenbergModel) -> list[str]:
-    """Return the J's `model` targets but could not separate, so left out of its fit."""
-    return [label for label in model.dists if label not in model.ex_params]
-
-
-def exchange_standard_errors(model: HeisenbergModel) -> dict[str, float]:
-    """Return the standard error of each fitted J of `model`, in meV/muB^2.
-
-    From the covariance sigma^2 (X^T X)^-1 of the least-squares fit, with sigma^2 =
-    RSS / (n - p); infinite for n = p.
-    """
-    columns = [column for column in model.ex_mat.columns if column != "E"]
-    design = model.ex_mat[columns].to_numpy(dtype=float)
-    energies = model.ex_mat["E"].to_numpy(dtype=float)
-    residuals = energies - design @ np.linalg.lstsq(design, energies, rcond=None)[0]
-    degrees_of_freedom = len(energies) - len(columns)
-    variance = (
-        residuals @ residuals / degrees_of_freedom if degrees_of_freedom else math.inf
-    )
-    errors = np.sqrt(variance * np.diag(np.linalg.pinv(design.T @ design)))
-    return {
-        column: MEV_PER_EV * float(error)
-        for column, error in zip(columns, errors, strict=True)
-        if column != "E0"
-    }
 
 
 def largest_exchange_shift(
@@ -604,7 +486,7 @@ def largest_exchange_shift(
                 model.ex_params[label],
                 max(error, SMALLEST_STANDARD_ERROR),
             )
-            for label, error in exchange_standard_errors(model).items()
+            for label, error in model.exchange_standard_errors.items()
         }
 
     before = by_bond(previous)
@@ -615,35 +497,22 @@ def largest_exchange_shift(
     return max(shifts)
 
 
-def cross_validated_r_squared(model: HeisenbergModel) -> float:
-    """Return 1 - (leave-one-out error / standard deviation of the energies)^2."""
-    energy_spread = MEV_PER_EV * float(np.std(model.energies_per_magnetic_ion))
-    return 1 - (model.leave_one_out_error / energy_spread) ** 2
-
-
 def predicted_lowest_candidate(
-    model: HeisenbergModel,
-    computed: list[Structure],
-    candidates: list[Structure],
-    parent: Structure,
-    shells: int,
-    maker: BaseExchangeMaker,
+    mapper: HeisenbergMapper, candidates: list[Structure]
 ) -> Structure | None:
-    """Return the candidate `model` predicts below every computed ordering, if any.
+    """Return the candidate `mapper`'s fit predicts below every fitted ordering, if any.
 
-    Computed and candidate orderings are predicted alike, from their spin signs and
-    the mean squared moment of the lowest computed ordering, so the comparison does
-    not depend on how the moments changed in the statics.
+    Fitted and candidate orderings are predicted alike, from their spin signs and the
+    RMS moment of the lowest fitted ordering, so the comparison does not depend on how
+    the moments changed in the statics.
     """
-    rows = design_matrix(parent, [*computed, *candidates], shells, maker)
-    lowest_index = int(np.argmin(model.energies_per_magnetic_ion))
-    lowest_moments = model.magnetic_structures[lowest_index].site_properties["magmom"]
-    squared_moment = float(np.mean(np.square(lowest_moments)))
-    exchange = [
-        model.ex_params.get(label, 0.0) * squared_moment / MEV_PER_EV
-        for label in model.dists
-    ]
-    predicted = rows @ np.array([model.ex_params["E0"], *exchange])
+    computed = mapper.structures
+    lowest_index = int(np.argmin(mapper.energies_per_magnetic_ion))
+    lowest_moments = mapper.magnetic_structures[lowest_index].site_properties["magmom"]
+    moment = float(np.sqrt(np.mean(np.square(lowest_moments))))
+    predicted = mapper.predicted_energies_per_magnetic_ion(
+        [*computed, *candidates], moment
+    )
     lowest = int(np.argmin(predicted))
     return candidates[lowest - len(computed)] if lowest >= len(computed) else None
 

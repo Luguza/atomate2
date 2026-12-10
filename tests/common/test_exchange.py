@@ -17,7 +17,6 @@ from jobflow import Job, Maker, job, run_locally
 from pymatgen.core import Lattice, Structure
 from pymatgen.io.vampire import VampireOutput
 from pymatgen.io.vasp.inputs import Kpoints
-from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 
 from atomate2.common.flows.exchange import BaseExchangeMaker
 from atomate2.common.jobs import exchange as exchange_jobs
@@ -27,7 +26,6 @@ from atomate2.common.jobs.exchange import (
     required_divisions,
     run_shell_round,
     select_orderings,
-    symmetrize_to_paramagnetic_parent,
 )
 from atomate2.common.schemas.exchange import (
     CandidatePool,
@@ -44,7 +42,6 @@ MODEL_CUTOFF = 6.0  # Angstrom: couples the 4 and 5.66 Angstrom Mn-Mn bonds, not
 E0 = -5.0  # eV per Mn
 J1 = -2.0  # meV/muB^2, nearest Mn-Mn bond
 J2 = 0.3  # meV/muB^2, second-nearest Mn-Mn bond
-PRIM_CUBIC_SPACE_GROUP = 221  # Pm-3m
 DEFAULT_MAGMOMS = {"Mn": MOMENT}
 # Three shell steps, J1 to J3, so the loop can confirm that J3 adds nothing.
 MAX_SHELLS = 3
@@ -201,18 +198,6 @@ def assert_recovers_exchange(ex_params: dict) -> None:
     assert ex_params == pytest.approx(
         {"E0": E0, "J1(Mn1-Mn1)": J1, "J2(Mn1-Mn1)": J2, "J3(Mn1-Mn1)": 0.0}, abs=1e-6
     )
-
-
-def test_symmetrize_removes_moments_and_distortion(parent):
-    distorted = parent.copy()
-    distorted.translate_sites([0], [0.01, 0, 0])
-    distorted.add_site_property("magmom", [MOMENT, 0.0])
-
-    symmetrized = symmetrize_to_paramagnetic_parent.original(distorted)
-
-    assert "magmom" not in symmetrized.site_properties
-    analyzer = SpacegroupAnalyzer(symmetrized)
-    assert analyzer.get_space_group_number() == PRIM_CUBIC_SPACE_GROUP
 
 
 def test_prepare_candidates_finds_mesh_and_shell_steps(parent, model_enumerator):

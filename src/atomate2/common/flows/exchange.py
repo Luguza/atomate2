@@ -6,8 +6,8 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from jobflow import Flow, Maker
-from pymatgen.analysis.magnetism.heisenberg import DEFAULT_SYMPREC
+from jobflow import Flow, Maker, job
+from pymatgen.analysis.magnetism.heisenberg import DEFAULT_SYMPREC, paramagnetic_parent
 
 from atomate2.common.jobs.exchange import (
     MAX_CELL_SIZE,
@@ -17,7 +17,6 @@ from atomate2.common.jobs.exchange import (
     magnetic_analyzer,
     prepare_candidates,
     run_shell_round,
-    symmetrize_to_paramagnetic_parent,
 )
 
 if TYPE_CHECKING:
@@ -67,8 +66,8 @@ class BaseExchangeMaker(Maker, ABC):
         If given, relaxes the input structure first, ferromagnetic with
         ``default_magmoms``; the fit then uses the relaxed geometry. If None, it
         uses the input structure. Either is symmetrized to its paramagnetic space
-        group first, at ``PARENT_SYMPREC``, which removes small distortions of the
-        ordered phase.
+        group first, by pymatgen's ``paramagnetic_parent``, which removes small
+        distortions of the ordered phase.
     default_magmoms : dict[str, float] | None
         Initial moments (muB) of the elements that can carry a moment. If None,
         pymatgen's ``default_magmoms.yaml`` is used.
@@ -126,7 +125,11 @@ class BaseExchangeMaker(Maker, ABC):
             relax = self.relax_maker.make(ferromagnetic)
             jobs.append(relax)
             geometry = relax.output.structure
-        parent = symmetrize_to_paramagnetic_parent(geometry)
+        # Undoes the small distortion of the ordered phase that experimental and
+        # relaxed geometries keep; it would split the sublattices and change the J's.
+        parent = job(paramagnetic_parent, name="symmetrize to paramagnetic parent")(
+            geometry
+        )
         pool = prepare_candidates(parent.output, self)
         # Replaces itself round by round, so its output is the final ExchangeFit.
         fit = run_shell_round(

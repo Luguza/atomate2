@@ -80,9 +80,6 @@ class ExchangeFit(BaseModel):
         description="The model at the final shell count, fitted on stable orderings."
     )
     shells: int = Field(description="Shell count of heisenberg_model.")
-    exchange_standard_errors: dict[str, float] = Field(
-        description="Standard error of each J in meV/muB^2, from the fit's covariance."
-    )
     rounds: list[ShellRound] = Field(description="One summary per round.")
     stop_reason: StopReason = Field(description="Why the loop ended.")
 
@@ -171,7 +168,7 @@ class ExchangeDocument(BaseModel):
             residual_standard_error=model.residual_standard_error,
             leave_one_out_error=model.leave_one_out_error,
             ex_params=model.ex_params,
-            exchange_standard_errors=fit.exchange_standard_errors,
+            exchange_standard_errors=model.exchange_standard_errors,
             heisenberg_model=model,
             rounds=fit.rounds,
             stop_reason=fit.stop_reason,
