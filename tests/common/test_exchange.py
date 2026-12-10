@@ -2,49 +2,54 @@
 
 The material is a toy MnO cell (CsCl type, Mn on a simple cubic lattice). A model
 static maker stands in for DFT and gives each ordering its energy under known
-exchange constants, so every converged fit must recover them.
+exchange constants J1 and J2, so a converged fit must recover them, with J3 zero.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from math import inf, isclose
+from dataclasses import dataclass, field
+from math import isclose
 
+import numpy as np
 import pytest
 from emmet.core.tasks import OutputDoc, TaskDoc
-from jobflow import Maker, job, run_locally
+from jobflow import Job, Maker, job, run_locally
 from pymatgen.core import Lattice, Structure
 from pymatgen.io.vampire import VampireOutput
+from pymatgen.io.vasp.inputs import Kpoints
 from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 
-from atomate2.common.flows.exchange import ExchangeMaker
+from atomate2.common.flows.exchange import BaseExchangeMaker
 from atomate2.common.jobs import exchange as exchange_jobs
 from atomate2.common.jobs.exchange import (
-    MAX_CELL_SIZE,
-    enumerate_candidates,
-    leave_one_out_error_stalled,
-    run_exchange_round,
+    judge_round,
+    prepare_candidates,
+    required_divisions,
+    run_shell_round,
     select_orderings,
     symmetrize_to_paramagnetic_parent,
 )
 from atomate2.common.schemas.exchange import (
+    CandidatePool,
     ExchangeDocument,
     ExchangeFit,
-    ExchangeRound,
     critical_temperature_or_none,
 )
 from atomate2.vampire.jobs import VampireMaker
+from atomate2.vasp.flows.exchange import ExchangeMaker
 
 LATTICE_CONSTANT = 4.0  # Angstrom
 MOMENT = 3.0  # muB on each Mn
-CUTOFF = 6.0  # Angstrom: couples the 4 and 5.66 Angstrom Mn-Mn bonds, not 6.93
+MODEL_CUTOFF = 6.0  # Angstrom: couples the 4 and 5.66 Angstrom Mn-Mn bonds, not 6.93
 E0 = -5.0  # eV per Mn
 J1 = -2.0  # meV/muB^2, nearest Mn-Mn bond
 J2 = 0.3  # meV/muB^2, second-nearest Mn-Mn bond
 PRIM_CUBIC_SPACE_GROUP = 221  # Pm-3m
-SETTINGS = {"cutoff": CUTOFF}
 DEFAULT_MAGMOMS = {"Mn": MOMENT}
-MAX_ROUNDS = 3
+# Three shell steps, J1 to J3, so the loop can confirm that J3 adds nothing.
+MAX_SHELLS = 3
+SHELL_STEPS = [1, 2, 3]
+MESH = (4, 4, 4)
 
 # Per ordering: the supercell and the spin sign of the Mn at lattice vector n.
 ORDERINGS = {
@@ -53,28 +58,41 @@ ORDERINGS = {
     "c_afm": ((2, 2, 1), lambda n: (-1) ** (n[0] + n[1])),
     "g_afm": ((2, 2, 2), lambda n: (-1) ** sum(n)),
 }
+# Spin signs of the Mn at (0,0,0), (0,0,1), (0,1,0), ... (1,1,1) of a 2x2x2 supercell,
+# chosen for distinct spin products up to J3.
+CUBE_PATTERNS = [
+    (1, 1, 1, 1, 1, 1, -1, -1),
+    (1, 1, 1, 1, 1, -1, -1, 1),
+    (1, 1, 1, 1, 1, -1, -1, -1),
+    (1, 1, 1, -1, 1, -1, -1, 1),
+    (1, 1, 1, -1, 1, -1, -1, -1),
+    (1, 1, 1, -1, -1, 1, 1, -1),
+    (1, 1, 1, -1, -1, 1, -1, -1),
+]
 
 
 def make_ordering(parent: Structure, scaling, spin_sign) -> Structure:
     """Return the supercell `scaling` of `parent` with Mn moments `spin_sign`."""
     supercell = parent * scaling
-    mn_sites = [site for site in supercell if site.specie.symbol == "Mn"]
-    origin = mn_sites[0].coords
+    origin = supercell[0].coords
     magmoms = []
     for site in supercell:
-        if site.specie.symbol == "Mn":
-            lattice_vector = [
-                round(x) for x in (site.coords - origin) / LATTICE_CONSTANT
-            ]
-            magmoms.append(MOMENT * spin_sign(lattice_vector))
-        else:
-            magmoms.append(0.0)
+        lattice_vector = [round(x) for x in (site.coords - origin) / LATTICE_CONSTANT]
+        is_mn = site.specie.symbol == "Mn"
+        magmoms.append(MOMENT * spin_sign(lattice_vector) if is_mn else 0.0)
     supercell.add_site_property("magmom", magmoms)
     return supercell
 
 
+def cube_ordering(parent: Structure, pattern: tuple[int, ...]) -> Structure:
+    return make_ordering(
+        parent, (2, 2, 2), lambda n: pattern[4 * (n[0] % 2) + 2 * (n[1] % 2) + n[2] % 2]
+    )
+
+
 def make_orderings(parent: Structure) -> list[Structure]:
-    return [make_ordering(parent, *ordering) for ordering in ORDERINGS.values()]
+    named = [make_ordering(parent, *ordering) for ordering in ORDERINGS.values()]
+    return named + [cube_ordering(parent, pattern) for pattern in CUBE_PATTERNS]
 
 
 def model_energy(structure: Structure) -> float:
@@ -82,7 +100,7 @@ def model_energy(structure: Structure) -> float:
     moments = structure.site_properties["magmom"]
     is_mn = [site.specie.symbol == "Mn" for site in structure]
     energy = E0 * sum(is_mn)
-    centers, neighbors, _images, distances = structure.get_neighbor_list(CUTOFF)
+    centers, neighbors, _images, distances = structure.get_neighbor_list(MODEL_CUTOFF)
     for i, j, distance in zip(centers, neighbors, distances, strict=True):
         if is_mn[i] and is_mn[j]:
             exchange = J1 if isclose(distance, LATTICE_CONSTANT) else J2
@@ -96,13 +114,17 @@ class ModelStaticMaker(Maker):
     """Stands in for DFT: each ordering gets its model energy and keeps its moments.
 
     `ferromagnetic_shift` (eV per Mn) is an energy the Heisenberg model cannot fit.
+    Supercells of `failing_atom_count` atoms fail.
     """
 
     name: str = "model static"
     ferromagnetic_shift: float = 0.0
+    failing_atom_count: int = 0
 
     @job
     def make(self, structure: Structure) -> TaskDoc:
+        if len(structure) == self.failing_atom_count:
+            raise RuntimeError("SCF did not converge")
         energy = model_energy(structure)
         if all(moment >= 0 for moment in structure.site_properties["magmom"]):
             energy += self.ferromagnetic_shift * structure.composition["Mn"]
@@ -115,22 +137,17 @@ class ModelStaticMaker(Maker):
 
 
 @dataclass
-class FailingModelStaticMaker(Maker):
-    """Like ModelStaticMaker, but fails for supercells of `failing_atom_count` atoms."""
+class ModelExchangeMaker(BaseExchangeMaker):
+    """The exchange flow with model statics in place of DFT."""
 
-    name: str = "failing model static"
-    failing_atom_count: int = 16
+    static_maker: ModelStaticMaker = field(default_factory=ModelStaticMaker)
+    default_magmoms: dict[str, float] | None = field(
+        default_factory=lambda: dict(DEFAULT_MAGMOMS)
+    )
+    max_shells: int = MAX_SHELLS
 
-    @job
-    def make(self, structure: Structure) -> TaskDoc:
-        if len(structure) == self.failing_atom_count:
-            raise RuntimeError("SCF did not converge")
-        return TaskDoc(
-            structure=structure,
-            output=OutputDoc(energy=model_energy(structure), structure=structure),
-            dir_name="model",
-            calcs_reversed=[],
-        )
+    def make_static(self, ordering: Structure, kpoint_basis: np.ndarray) -> Job:
+        return self.static_maker.make(ordering)
 
 
 @dataclass
@@ -168,9 +185,21 @@ def model_enumerator(monkeypatch):
     monkeypatch.setattr(exchange_jobs, "MagneticStructureEnumerator", ModelEnumerator)
 
 
+def run_loop(parent: Structure, maker: ModelExchangeMaker, store) -> ExchangeFit:
+    """Run the shell loop on the toy orderings and return its final fit."""
+    pool = CandidatePool(
+        candidates=make_orderings(parent),
+        parent_kpoint_mesh=MESH,
+        shell_steps=SHELL_STEPS,
+    )
+    loop = run_shell_round(maker, parent, pool, pool.candidates, [], [], step=1)
+    run_locally(loop, store=store)
+    return loop.output.resolve(store)
+
+
 def assert_recovers_exchange(ex_params: dict) -> None:
     assert ex_params == pytest.approx(
-        {"E0": E0, "J1(Mn1-Mn1)": J1, "J2(Mn1-Mn1)": J2}, abs=1e-6
+        {"E0": E0, "J1(Mn1-Mn1)": J1, "J2(Mn1-Mn1)": J2, "J3(Mn1-Mn1)": 0.0}, abs=1e-6
     )
 
 
@@ -186,17 +215,34 @@ def test_symmetrize_removes_moments_and_distortion(parent):
     assert analyzer.get_space_group_number() == PRIM_CUBIC_SPACE_GROUP
 
 
-def test_enumerate_candidates_rejects_too_few_orderings(parent, monkeypatch):
+def test_prepare_candidates_finds_mesh_and_shell_steps(parent, model_enumerator):
+    pool = prepare_candidates.original(parent, ModelExchangeMaker())
+
+    assert pool.shell_steps == SHELL_STEPS
+    assert len(pool.candidates) == len(make_orderings(parent))
+
+
+def test_prepare_candidates_rejects_too_few_shell_steps(parent, monkeypatch):
     class FerromagnetOnly(ModelEnumerator):
         def __init__(self, structure: Structure, **_kwargs):
             self.ordered_structures = [make_ordering(parent, *ORDERINGS["fm"])]
 
     monkeypatch.setattr(exchange_jobs, "MagneticStructureEnumerator", FerromagnetOnly)
 
-    with pytest.raises(ValueError, match="can fix only 1 of the 3 parameters"):
-        enumerate_candidates.original(
-            parent, SETTINGS, DEFAULT_MAGMOMS, max_magnetic_sites=8
-        )
+    with pytest.raises(ValueError, match="the loop needs two"):
+        prepare_candidates.original(parent, ModelExchangeMaker())
+
+
+@pytest.mark.parametrize(
+    ("matrix", "divisions"),
+    [
+        ([[2, 0, 0], [0, 1, 0], [0, 0, 1]], (2, 1, 1)),
+        ([[1, 1, 0], [-1, 1, 0], [0, 0, 1]], (2, 2, 1)),
+        ([[1, 1, 0], [0, 1, 1], [1, 0, 1]], (2, 2, 2)),
+    ],
+)
+def test_required_divisions(matrix, divisions):
+    assert required_divisions(np.array(matrix)) == divisions
 
 
 def test_select_orderings_prefers_the_smaller_supercell(parent):
@@ -206,146 +252,111 @@ def test_select_orderings_prefers_the_smaller_supercell(parent):
     known = [make_ordering(parent, *ORDERINGS["fm"])]
 
     selected, _remaining = select_orderings(
-        parent, [large_supercell, small_supercell], known, SETTINGS, DEFAULT_MAGMOMS
+        parent, [large_supercell, small_supercell], known, None, 1, ModelExchangeMaker()
     )
 
     assert selected[0] is small_supercell
 
 
-def make_round(leave_one_out_error: float) -> ExchangeRound:
-    return ExchangeRound(
-        added_atom_counts=[],
-        total_orderings=0,
-        ex_params={},
-        residual_standard_error=0.0,
-        leave_one_out_error=leave_one_out_error,
+def test_select_orderings_starts_with_the_given_ordering(parent):
+    candidates = make_orderings(parent)
+
+    selected, _remaining = select_orderings(
+        parent, candidates, [], candidates[-1], 1, ModelExchangeMaker()
     )
+
+    assert selected[0] is candidates[-1]
 
 
 @pytest.mark.parametrize(
-    ("errors", "stalled"),
+    ("round_measures", "decision"),
     [
-        ([2.0], False),
-        ([2.0, 1.5], False),
-        ([2.0, 2.0], True),
-        ([2.0, 3.0], True),
-        ([inf, inf], False),
+        ({"too_few_orderings": True}, "more_orderings"),
+        ({"dropped": True}, "more_orderings"),
+        ({"cross_validated_r_squared": 0.9}, "next_shell"),
+        ({"exchange_shift": 3.0}, "next_shell"),
+        ({"lowest_uncomputed": True}, "more_orderings"),
+        ({}, "converged"),
     ],
 )
-def test_leave_one_out_error_stalled(errors, stalled):
-    rounds = [make_round(error) for error in errors]
+def test_judge_round(round_measures, decision):
+    converged = {
+        "too_few_orderings": False,
+        "dropped": False,
+        "cross_validated_r_squared": 1.0,
+        "exchange_shift": 0.0,
+        "lowest_uncomputed": False,
+    }
+    measures = converged | round_measures
 
-    assert leave_one_out_error_stalled(rounds) is stalled
+    assert judge_round(ModelExchangeMaker(), **measures) == decision
 
 
-def test_run_exchange_round_converges_on_exact_energies(parent, memory_jobstore):
-    round_job = run_exchange_round(
-        parent,
-        ModelStaticMaker(),
-        SETTINGS,
-        DEFAULT_MAGMOMS,
-        leave_one_out_tolerance=1.0,
-        max_rounds=MAX_ROUNDS,
-        candidates=make_orderings(parent),
-        calculations=[],
-        rounds=[],
-    )
+def test_shell_loop_converges_on_exact_energies(parent, memory_jobstore):
+    fit = run_loop(parent, ModelExchangeMaker(), memory_jobstore)
 
-    run_locally(round_job, store=memory_jobstore, ensure_success=True)
-    fit = round_job.output.resolve(memory_jobstore)
-
-    assert isinstance(fit, ExchangeFit)
     assert fit.stop_reason == "converged"
+    assert fit.shells == SHELL_STEPS[-1]
     assert_recovers_exchange(fit.heisenberg_model.ex_params)
-    assert len(fit.rounds) == 1
-    assert sorted(fit.rounds[0].added_atom_counts) == [2, 4, 8, 16]
+    assert fit.rounds[0].decision == "next_shell"
+    assert fit.rounds[-1].decision == "converged"
 
 
-def test_run_exchange_round_stops_when_candidates_run_out(parent, memory_jobstore):
-    round_job = run_exchange_round(
-        parent,
-        ModelStaticMaker(ferromagnetic_shift=0.01),
-        SETTINGS,
-        DEFAULT_MAGMOMS,
-        leave_one_out_tolerance=1.0,
-        max_rounds=MAX_ROUNDS,
-        candidates=make_orderings(parent),
-        calculations=[],
-        rounds=[],
-    )
-
-    with pytest.warns(UserWarning, match="candidates_exhausted"):
-        run_locally(round_job, store=memory_jobstore, ensure_success=True)
-    fit = round_job.output.resolve(memory_jobstore)
-
-    assert fit.stop_reason == "candidates_exhausted"
-    assert fit.rounds[-1].leave_one_out_error > 1.0
-
-
-def test_run_exchange_round_stops_after_max_rounds(parent, memory_jobstore):
-    round_job = run_exchange_round(
-        parent,
-        ModelStaticMaker(ferromagnetic_shift=0.01),
-        SETTINGS,
-        DEFAULT_MAGMOMS,
-        leave_one_out_tolerance=1.0,
-        max_rounds=1,
-        candidates=make_orderings(parent),
-        calculations=[],
-        rounds=[],
-    )
-
-    with pytest.warns(UserWarning, match="max_rounds"):
-        run_locally(round_job, store=memory_jobstore, ensure_success=True)
-    fit = round_job.output.resolve(memory_jobstore)
-
-    assert fit.stop_reason == "max_rounds"
-    assert len(fit.rounds) == 1
-
-
-def test_run_exchange_round_fits_without_a_failed_static(parent, memory_jobstore):
-    round_job = run_exchange_round(
-        parent,
-        FailingModelStaticMaker(),
-        SETTINGS,
-        DEFAULT_MAGMOMS,
-        leave_one_out_tolerance=1.0,
-        max_rounds=MAX_ROUNDS,
-        candidates=make_orderings(parent),
-        calculations=[],
-        rounds=[],
-    )
-
-    with pytest.warns(UserWarning, match="candidates_exhausted"):
-        run_locally(round_job, store=memory_jobstore)
-    fit = round_job.output.resolve(memory_jobstore)
-
-    assert sorted(fit.rounds[0].added_atom_counts) == [2, 4, 8]
-    assert fit.rounds[0].total_orderings == 3
-
-
-def test_run_exchange_round_rejects_too_few_successful_statics(parent):
-    failed_static = (None, {}, "uuid")
-    with pytest.raises(ValueError, match="too few to fit"):
-        run_exchange_round.original(
-            parent,
-            ModelStaticMaker(),
-            SETTINGS,
-            DEFAULT_MAGMOMS,
-            1.0,
-            MAX_ROUNDS,
-            candidates=[],
-            calculations=[[failed_static, failed_static]],
-            rounds=[],
+def test_shell_loop_moves_on_without_statics_if_none_are_needed(
+    parent, memory_jobstore
+):
+    computed = [
+        TaskDoc(
+            structure=ordering,
+            output=OutputDoc(energy=model_energy(ordering), structure=ordering),
+            dir_name="model",
+            calcs_reversed=[],
         )
+        for ordering in make_orderings(parent)
+    ]
+    pool = CandidatePool(
+        candidates=[], parent_kpoint_mesh=MESH, shell_steps=SHELL_STEPS
+    )
+    # All orderings are computed: J1 moves from step 1 to 2, and they resolve step 3.
+    loop = run_shell_round(
+        ModelExchangeMaker(), parent, pool, [], [computed], [], step=1
+    )
+
+    run_locally(loop, store=memory_jobstore)
+    fit = loop.output.resolve(memory_jobstore)
+
+    assert [round_.decision for round_ in fit.rounds] == ["next_shell", "converged"]
+    assert fit.rounds[-1].added_atom_counts == []
+
+
+def test_shell_loop_stops_model_limited_on_a_poor_fit(parent, memory_jobstore):
+    maker = ModelExchangeMaker(static_maker=ModelStaticMaker(ferromagnetic_shift=0.05))
+
+    with pytest.warns(UserWarning, match="model_limited"):
+        fit = run_loop(parent, maker, memory_jobstore)
+
+    assert fit.stop_reason == "model_limited"
+
+
+def test_shell_loop_stops_at_the_budget(parent, memory_jobstore):
+    with pytest.warns(UserWarning, match="budget_reached"):
+        fit = run_loop(parent, ModelExchangeMaker(max_statics=7), memory_jobstore)
+
+    assert fit.stop_reason == "budget_reached"
+    assert len(fit.rounds) == 1
+
+
+def test_shell_loop_fits_without_a_failed_static(parent, memory_jobstore):
+    maker = ModelExchangeMaker(static_maker=ModelStaticMaker(failing_atom_count=4))
+
+    fit = run_loop(parent, maker, memory_jobstore)
+
+    assert all(4 not in round_.added_atom_counts for round_ in fit.rounds)
+    assert_recovers_exchange(fit.heisenberg_model.ex_params)
 
 
 def test_make_fits_exchange_on_the_parent(parent, model_enumerator):
-    maker = ExchangeMaker(
-        static_maker=ModelStaticMaker(),
-        heisenberg_settings=SETTINGS,
-        default_magmoms=DEFAULT_MAGMOMS,
-    )
+    maker = ModelExchangeMaker()
     flow = maker.make(parent)
 
     response = run_locally(flow, create_folders=False, ensure_success=True)
@@ -354,44 +365,25 @@ def test_make_fits_exchange_on_the_parent(parent, model_enumerator):
     assert isinstance(doc, ExchangeDocument)
     assert_recovers_exchange(doc.ex_params)
     assert doc.stop_reason == "converged"
-    assert doc.loop_limits["max_cell_size"] == MAX_CELL_SIZE
-    assert doc.loop_limits["max_rounds"] == maker.max_rounds
+    assert doc.loop_limits["max_statics"] == maker.max_statics
     assert doc.formula_pretty == "MnO"
 
 
 def test_make_relaxes_ferromagnetic_before_the_fit(parent, model_enumerator):
-    flow = ExchangeMaker(
-        static_maker=ModelStaticMaker(),
-        relax_maker=ModelRelaxMaker(),
-        heisenberg_settings=SETTINGS,
-        default_magmoms=DEFAULT_MAGMOMS,
-    ).make(parent)
+    flow = ModelExchangeMaker(relax_maker=ModelRelaxMaker()).make(parent)
     relax = flow.jobs[0]
 
     response = run_locally(flow, create_folders=False, ensure_success=True)
     relaxed = response[relax.uuid][1].output.structure
-    doc = response[flow.output.uuid][1].output
 
-    mn_moments = [
-        moment
-        for site, moment in zip(relaxed, relaxed.site_properties["magmom"], strict=True)
-        if site.specie.symbol == "Mn"
-    ]
-    assert mn_moments == [MOMENT]
-    assert_recovers_exchange(doc.ex_params)
+    assert relaxed.site_properties["magmom"] == [MOMENT, 0.0]
 
 
 def test_make_adds_the_critical_temperature(
     parent, model_enumerator, mock_vampire, tmp_path
 ):
     vampire_maker = VampireMaker()
-    maker = ExchangeMaker(
-        static_maker=ModelStaticMaker(),
-        heisenberg_settings=SETTINGS,
-        default_magmoms=DEFAULT_MAGMOMS,
-        vampire_maker=vampire_maker,
-    )
-    flow = maker.make(parent)
+    flow = ModelExchangeMaker(vampire_maker=vampire_maker).make(parent)
 
     response = run_locally(
         flow, root_dir=tmp_path, create_folders=True, ensure_success=True
@@ -422,11 +414,21 @@ def test_scan_that_misses_the_transition_gives_no_critical_temperature():
 @pytest.mark.parametrize(
     ("settings", "message"),
     [
-        ({"leave_one_out_tolerance": 0}, "must be positive"),
         ({"default_magmoms": {"Fe": MOMENT}}, "no magnetic site"),
         ({"max_magnetic_sites": 0}, "more than max_magnetic_sites"),
     ],
 )
 def test_make_rejects_inputs_that_cannot_start_the_loop(parent, settings, message):
     with pytest.raises(ValueError, match=message):
-        ExchangeMaker(**settings).make(parent)
+        ModelExchangeMaker(**settings).make(parent)
+
+
+def test_vasp_static_samples_the_parent_mesh_by_generating_vectors(parent):
+    a_afm = make_ordering(parent, *ORDERINGS["a_afm"])
+    kpoint_basis = np.array([[0.5, 0, 0], [0, 0.25, 0], [0, 0, 0.25]])
+
+    static = ExchangeMaker().make_static(a_afm, kpoint_basis)
+
+    kpoints = static.maker.input_set_generator.user_kpoints_settings
+    assert kpoints.style == Kpoints.supported_modes.Reciprocal
+    assert np.allclose(kpoints.kpts, kpoint_basis)

@@ -10,82 +10,88 @@ from pymatgen.analysis.magnetism.heisenberg import HeisenbergModel
 from pymatgen.core.structure import Structure
 from pymatgen.io.vampire import MonteCarloSettings, VampireOutput
 
-# Why the convergence loop ended: the fit met the tolerance, every candidate was
-# computed, a round did not lower the leave-one-out error, or the loop ran its
-# maximum number of rounds.
-StopReason = Literal["converged", "candidates_exhausted", "stalled", "max_rounds"]
+# What one round's check decides: stop converged, compute more orderings for the same
+# shell step, or move to the next shell step.
+StepDecision = Literal["converged", "more_orderings", "next_shell"]
+
+# Why the loop ended: converged; the fit still poor at the last shell step (not
+# Heisenberg-like); the shell steps, the candidates or the statics budget ran out.
+StopReason = Literal[
+    "converged",
+    "model_limited",
+    "shells_exhausted",
+    "candidates_exhausted",
+    "budget_reached",
+]
 
 # Pydantic config that writes an infinite float as `Infinity` in JSON, not `null`,
 # so it reloads as a float.
 JSON_INFINITY_CONFIG = ConfigDict(ser_json_inf_nan="constants")
 
 
-class ExchangeRound(BaseModel):
-    """Summary of the Heisenberg fit after one round of selected orderings."""
+class CandidatePool(BaseModel):
+    """The enumerated orderings, the parent mesh they all fit, and the shell steps."""
+
+    candidates: list[Structure] = Field(
+        description="Orderings whose supercell folds the parent mesh onto itself."
+    )
+    parent_kpoint_mesh: tuple[int, int, int] = Field(
+        description="Gamma-centred mesh of the parent cell that every static samples."
+    )
+    shell_steps: list[int] = Field(
+        description="Shell counts, ascending, that add a J the candidates resolve; a "
+        "shell count that adds no J is skipped."
+    )
+
+
+class ShellRound(BaseModel):
+    """Summary of one round: its fit at shell step k against k-1, and the decision."""
 
     model_config = JSON_INFINITY_CONFIG
 
+    shells: int = Field(description="Shell count of this round's step.")
     added_atom_counts: list[int] = Field(
-        description="The atoms in each ordering this round added, one entry per "
-        "ordering."
+        description="The atoms in each ordering this round added, one per ordering."
     )
-    total_orderings: int = Field(
-        description="Number of orderings the fit used, from this and earlier rounds."
+    stable_orderings: int = Field(
+        description="Orderings fitted: those whose moments stayed near the lowest "
+        "ordering's, from this and earlier rounds."
     )
-    ex_params: dict[str, float] = Field(
-        description="Fitted J_ij in meV/muB^2 and 'E0' in eV per magnetic ion."
+    dropped_exchange: list[str] = Field(
+        description="J's the stable orderings cannot separate, so the fit left out."
     )
-    residual_standard_error: float = Field(
-        description="Residual standard error of the fit in meV per magnetic ion, "
-        "sqrt(RSS / (n - p)) with RSS the sum of squared fit errors, n the orderings "
-        "and p the fitted parameters, E0 included; infinite for n = p."
+    cross_validated_r_squared: float = Field(
+        description="Share of the energy variance the fit predicts for orderings it "
+        "left out."
     )
-    leave_one_out_error: float = Field(
-        description="RMS error of predicting each ordering's energy from a fit to all "
-        "the others, in meV per magnetic ion; infinite if one ordering alone fixes a J."
+    exchange_shift: float = Field(
+        description="Largest change of a J from the previous step's fit, in combined "
+        "standard errors; a new J counts as 0 at the previous step."
     )
-
-    @classmethod
-    def from_model(
-        cls, heisenberg_model: HeisenbergModel, added_atom_counts: list[int]
-    ) -> ExchangeRound:
-        """Construct the summary of a round from the model fitted after it.
-
-        Parameters
-        ----------
-        heisenberg_model : HeisenbergModel
-            The model fitted on the orderings of this and earlier rounds.
-        added_atom_counts : list[int]
-            The atoms in each ordering this round added.
-        """
-        return cls(
-            added_atom_counts=added_atom_counts,
-            total_orderings=len(heisenberg_model.structures),
-            ex_params=heisenberg_model.ex_params,
-            residual_standard_error=heisenberg_model.residual_standard_error,
-            leave_one_out_error=heisenberg_model.leave_one_out_error,
-        )
+    decision: StepDecision = Field(description="What the round's check decided.")
 
 
 class ExchangeFit(BaseModel):
-    """Final Heisenberg model of the convergence loop and the summary of each round."""
+    """The final Heisenberg model of the shell loop and how the loop ended."""
 
     model_config = JSON_INFINITY_CONFIG
 
     heisenberg_model: HeisenbergModel = Field(
-        description="The model fitted on the orderings of all rounds."
+        description="The model at the final shell count, fitted on stable orderings."
     )
-    rounds: list[ExchangeRound] = Field(
-        description="One summary per round, in the order the rounds ran."
+    shells: int = Field(description="Shell count of heisenberg_model.")
+    exchange_standard_errors: dict[str, float] = Field(
+        description="Standard error of each J in meV/muB^2, from the fit's covariance."
     )
+    rounds: list[ShellRound] = Field(description="One summary per round.")
     stop_reason: StopReason = Field(description="Why the loop ended.")
 
 
 class ExchangeDocument(BaseModel):
     """Final document with fitted Heisenberg exchange parameters and Tc.
 
-    This is the output of the ExchangeMaker workflow. The VAMPIRE fields are set
-    only if the Monte Carlo critical-temperature step was run.
+    This is the output of the exchange workflow. The VAMPIRE fields are set only if
+    the Monte Carlo critical-temperature step was run.
     """
 
     model_config = JSON_INFINITY_CONFIG
@@ -97,41 +103,37 @@ class ExchangeDocument(BaseModel):
     parent_structure: Structure = Field(
         description="The paramagnetic parent cell the orderings were mapped onto."
     )
-    heisenberg_settings: dict[str, float] = Field(
-        description="The {cutoff, symprec} the HeisenbergMapper fitted the model with."
-    )
+    shells: int = Field(description="Shell count of the final model.")
     residual_standard_error: float = Field(
-        description="Residual standard error of the fit that produced ex_params, in "
-        "meV per magnetic ion: sqrt(RSS / (n - p)) with RSS the sum of squared fit "
-        "errors, n the orderings and p the fitted parameters, E0 included. It "
-        "estimates the noise in the energies; infinite for n = p, where the fit is "
-        "exact.",
+        description="Residual standard error of the final fit, in meV per magnetic "
+        "ion: sqrt(RSS / (n - p)) with RSS the sum of squared fit errors, n the "
+        "orderings and p the fitted parameters, E0 included; infinite for n = p.",
     )
     leave_one_out_error: float = Field(
         description="RMS error of predicting each ordering's energy from a fit to all "
-        "the others, in meV per magnetic ion; the measure the convergence loop stops "
-        "on, and infinite if one ordering alone fixes a J.",
+        "the others, in meV per magnetic ion; infinite if one ordering alone fixes "
+        "a J.",
     )
     ex_params: dict[str, float] = Field(
         description="Fitted exchange parameters keyed by interaction label. The "
         "J_ij are in meV/muB^2 (they multiply the raw moments); the included 'E0' "
         "offset is in eV per magnetic ion.",
     )
+    exchange_standard_errors: dict[str, float] = Field(
+        description="Standard error of each J in meV/muB^2."
+    )
     heisenberg_model: HeisenbergModel = Field(
         description="The fitted Heisenberg model, with the exchange matrix it was "
         "fitted from."
     )
-    rounds: list[ExchangeRound] = Field(
-        description="Fit summary after each round of the convergence loop."
-    )
-    stop_reason: StopReason = Field(
-        description="Why the convergence loop ended; only 'converged' means the fit "
-        "met leave_one_out_tolerance.",
-    )
+    rounds: list[ShellRound] = Field(description="One summary per round of statics.")
+    stop_reason: StopReason = Field(description="Why the loop ended.")
     loop_limits: dict[str, float] = Field(
-        description="The limits of the convergence loop the fit ran with: the maker's "
-        "leave_one_out_tolerance, max_magnetic_sites and max_rounds, and the fixed "
-        "max_cell_size and orderings_per_parameter.",
+        description="The settings that bounded and judged the loop."
+    )
+    parent_kpoint_mesh: tuple[int, int, int] = Field(
+        description="Gamma-centred mesh of the parent cell that every static sampled, "
+        "each in its own supercell."
     )
     vampire_settings: MonteCarloSettings | None = Field(
         None, description="Settings of the VAMPIRE Monte Carlo scan, if run."
@@ -149,6 +151,7 @@ class ExchangeDocument(BaseModel):
     def from_fit(
         cls,
         fit: ExchangeFit,
+        pool: CandidatePool,
         parent_structure: Structure,
         loop_limits: dict[str, float],
         vampire_output: VampireOutput | None = None,
@@ -156,35 +159,24 @@ class ExchangeDocument(BaseModel):
     ) -> ExchangeDocument:
         """Construct an ExchangeDocument from the loop's fit and optional VAMPIRE run.
 
-        Parameters
-        ----------
-        fit : ExchangeFit
-            The final fit of the convergence loop.
-        parent_structure : Structure
-            The paramagnetic parent cell the model was fitted on.
-        loop_limits : dict[str, float]
-            The limits of the convergence loop the fit ran with.
-        vampire_output : VampireOutput or None
-            The VAMPIRE temperature scan, if the critical-temperature step was run.
-        vampire_settings : MonteCarloSettings or None
-            The settings of that scan, if run.
-
         If the VAMPIRE scan does not bracket the order-disorder transition, this
         warns and leaves critical_temperature None; the scan itself is kept.
         """
         model = fit.heisenberg_model
         return cls(
             formula=parent_structure.formula,
-            formula_pretty=parent_structure.composition.reduced_formula,
+            formula_pretty=parent_structure.reduced_formula,
             parent_structure=parent_structure,
-            heisenberg_settings={"cutoff": model.cutoff, "symprec": model.symprec},
+            shells=fit.shells,
             residual_standard_error=model.residual_standard_error,
             leave_one_out_error=model.leave_one_out_error,
             ex_params=model.ex_params,
+            exchange_standard_errors=fit.exchange_standard_errors,
             heisenberg_model=model,
             rounds=fit.rounds,
             stop_reason=fit.stop_reason,
             loop_limits=loop_limits,
+            parent_kpoint_mesh=pool.parent_kpoint_mesh,
             vampire_settings=vampire_settings,
             vampire_output=vampire_output,
             critical_temperature=(

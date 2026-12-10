@@ -2,60 +2,60 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from jobflow import Flow, Maker
+from pymatgen.analysis.magnetism.heisenberg import DEFAULT_SYMPREC
 
 from atomate2.common.jobs.exchange import (
     MAX_CELL_SIZE,
-    ORDERINGS_PER_PARAMETER,
+    MAX_MOMENT_RATIO,
     build_exchange_doc,
     check_magnetic_sites,
-    enumerate_candidates,
     magnetic_analyzer,
-    run_exchange_round,
+    prepare_candidates,
+    run_shell_round,
     symmetrize_to_paramagnetic_parent,
 )
-from atomate2.vasp.jobs.core import StaticMaker
-from atomate2.vasp.sets.core import StaticSetGenerator
 
 if TYPE_CHECKING:
+    import numpy as np
     from jobflow import Job
     from pymatgen.core.structure import Structure
 
     from atomate2.vampire.jobs import VampireMaker
 
 
-__all__ = ["ExchangeMaker"]
+__all__ = ["BaseExchangeMaker"]
 
 
 @dataclass
-class ExchangeMaker(Maker):
+class BaseExchangeMaker(Maker, ABC):
     """Maker to fit Heisenberg exchange parameters on one fixed geometry.
 
     The flow enumerates the magnetic orderings of the paramagnetic parent cell in
-    supercells of up to ``max_magnetic_sites``, and fits a classical Heisenberg
-    Hamiltonian to their static energies with pymatgen's ``HeisenbergMapper``. Each
-    round runs statics only for the orderings that add the most information to the
-    fit per compute cost (D-optimal design), until every J within the cutoff is resolved
-    and the fit's leave-one-out error is at most ``leave_one_out_tolerance``. It
-    also stops when the candidates run out, or when a round does not lower the
-    leave-one-out error: then more orderings do not help, and the cutoff or the
-    DFT noise limits the fit. Each static is fitted with its output moments. If the
-    candidates cannot resolve every J within the cutoff, the flow raises before any
-    static runs.
+    supercells of up to ``max_magnetic_sites`` and fits a classical Heisenberg
+    Hamiltonian to their static energies with pymatgen's ``HeisenbergMapper``. It
+    loops over shell steps, the shell counts that add a J. Each round computes the
+    orderings (D-optimal per compute cost) that resolve its step k with
+    ``orderings_per_parameter`` per parameter, starting with the model's predicted
+    lowest ordering, and fits steps k-1 and k on the stable orderings, those whose
+    moments stayed near the lowest ordering's.
 
-    Besides ``leave_one_out_tolerance``, ``max_magnetic_sites`` and ``max_rounds``,
-    two fixed limits shape the loop: supercells hold at most ``MAX_CELL_SIZE`` parent
-    cells, and a round selects at most ``ORDERINGS_PER_PARAMETER`` orderings per
-    fitted parameter. The output document records all five in ``loop_limits``, and in
-    ``stop_reason`` why the loop ended. A failed static is left out of the fit; the
-    next round's selection picks the next best candidate.
+    The loop stops converged at step k when the fit resolves every J, its
+    cross-validated R^2 reaches ``min_cross_validated_r_squared``, no J moved from
+    step k-1 by more than ``max_exchange_shift`` standard errors (a new J counts as
+    0 there), and the predicted lowest ordering has been computed. A poor fit or a
+    moved J sends the loop to the next step; a dropped J or too few stable orderings
+    get more orderings at the same step. The output document records every round and
+    why the loop ended.
 
-    Convergence refers to the J's within the cutoff, which assumes the exchange
-    beyond it is negligible. To check that, run again with a larger ``cutoff`` in
-    ``heisenberg_settings`` and compare the J's.
+    Every static samples the same k-points: one Gamma-centred mesh of the parent
+    cell, which every candidate's supercell folds onto itself, so the energy
+    differences carry no k-point sampling error from the cell sizes. Subclasses write
+    the mesh into the static's input in ``make_static``.
 
     Originally implemented in atomate (v1) for VASP as the ``ExchangeWF``.
 
@@ -63,55 +63,59 @@ class ExchangeMaker(Maker):
     ----------
     name : str
         Name of the flows produced by this Maker.
-    static_maker : Maker
-        Maker for the static calculation of each ordering. VASP is the default.
     relax_maker : Maker | None
         If given, relaxes the input structure first, ferromagnetic with
-        ``default_magmoms``; the loop then fits on the relaxed geometry. If None, it
-        fits on the input structure. Either is symmetrized to its paramagnetic space
+        ``default_magmoms``; the fit then uses the relaxed geometry. If None, it
+        uses the input structure. Either is symmetrized to its paramagnetic space
         group first, at ``PARENT_SYMPREC``, which removes small distortions of the
         ordered phase.
-    heisenberg_settings : dict[str, float]
-        ``cutoff`` and ``symprec`` in Angstrom, passed to pymatgen's HeisenbergMapper
-        and ParentCell; unset keys take pymatgen's defaults. The cutoff fixes the J's
-        the fit targets.
     default_magmoms : dict[str, float] | None
         Initial moments (muB) of the elements that can carry a moment. If None,
         pymatgen's ``default_magmoms.yaml`` is used.
-    leave_one_out_tolerance : float
-        Largest accepted leave-one-out error of the fit, in meV per magnetic ion.
+    heisenberg_symprec : float
+        Symmetry tolerance (Angstrom) of pymatgen's ParentCell for the sublattices,
+        the J's and the shell lengths.
     max_magnetic_sites : int
         Most magnetic sites a supercell may hold for its orderings to be enumerated.
-        Every supercell shape up to that size is included. The number of orderings
-        grows about exponentially with it.
-    max_rounds : int
-        Most rounds of statics the loop runs; it stops unconverged after them. Bounds
-        the cost per material.
+        The number of orderings grows about exponentially with it.
+    max_shells : int
+        Largest shell count the loop may reach.
+    max_statics : int
+        Most statics per material; the loop stops when the next round would exceed it.
+    orderings_per_parameter : int
+        Stable orderings per fitted parameter (E0 and the J's) a round's fit needs.
+    min_cross_validated_r_squared : float
+        Smallest cross-validated R^2 of a converged fit.
+    max_exchange_shift : float
+        Largest change of a J between steps k-1 and k, in combined standard errors,
+        of a converged fit.
+    reciprocal_density : float
+        K-points per A^-3 of the parent's reciprocal volume: the sparsest parent mesh
+        the flow chooses.
     vampire_maker : VampireMaker | None
-        If given, runs a VAMPIRE Monte Carlo temperature scan on the fitted model for
+        If given, runs a VAMPIRE Monte Carlo temperature scan on the final model for
         the critical temperature.
     """
 
     name: str = "exchange"
-    # Tight SCF: the J's come from energy differences of a few meV per magnetic ion.
-    static_maker: Maker = field(
-        default_factory=lambda: StaticMaker(
-            input_set_generator=StaticSetGenerator(user_incar_settings={"EDIFF": 1e-7})
-        )
-    )
     relax_maker: Maker | None = None
-    heisenberg_settings: dict[str, float] = field(default_factory=dict)
     default_magmoms: dict[str, float] | None = None
-    leave_one_out_tolerance: float = 1.0
+    heisenberg_symprec: float = DEFAULT_SYMPREC
     max_magnetic_sites: int = 16
-    max_rounds: int = 3
+    max_shells: int = 6
+    max_statics: int = 60
+    orderings_per_parameter: int = 2
+    # Clean benchmark fits reach 0.99; FeSn, a poor fit, 0.90.
+    min_cross_validated_r_squared: float = 0.95
+    max_exchange_shift: float = 2.0
+    # atomate2's VASP default for non-metals.
+    reciprocal_density: float = 64
     vampire_maker: VampireMaker | None = None
 
     def make(self, structure: Structure) -> Flow:
         """Return a flow that fits exchange parameters on `structure`."""
-        # The parent below is only a job reference, so enumerate_candidates repeats
-        # the site check on it.
-        self._check_inputs(structure)
+        # The parent below is only a job reference, so check the input now.
+        check_magnetic_sites(structure, self.default_magmoms, self.max_magnetic_sites)
         jobs: list[Job | Flow] = []
 
         geometry = structure
@@ -122,66 +126,51 @@ class ExchangeMaker(Maker):
             relax = self.relax_maker.make(ferromagnetic)
             jobs.append(relax)
             geometry = relax.output.structure
-        parent_job = symmetrize_to_paramagnetic_parent(geometry)
-        jobs.append(parent_job)
-        parent = parent_job.output
-
-        candidates_job = enumerate_candidates(
-            parent,
-            self.heisenberg_settings,
-            self.default_magmoms,
-            self.max_magnetic_sites,
-        )
-        jobs.append(candidates_job)
-
+        parent = symmetrize_to_paramagnetic_parent(geometry)
+        pool = prepare_candidates(parent.output, self)
         # Replaces itself round by round, so its output is the final ExchangeFit.
-        round_job = run_exchange_round(
-            parent,
-            self.static_maker,
-            self.heisenberg_settings,
-            self.default_magmoms,
-            self.leave_one_out_tolerance,
-            self.max_rounds,
-            candidates=candidates_job.output,
-            calculations=[],
-            rounds=[],
+        fit = run_shell_round(
+            self, parent.output, pool.output, pool.output.candidates, [], [], step=1
         )
-        jobs.append(round_job)
-        fit = round_job.output
+        jobs += [parent, pool, fit]
 
         vampire_output = vampire_settings = None
         if self.vampire_maker is not None:
-            vampire_job = self.vampire_maker.make(fit.heisenberg_model)
-            jobs.append(vampire_job)
-            vampire_output = vampire_job.output
-            vampire_settings = self.vampire_maker.settings
+            vampire = self.vampire_maker.make(fit.output.heisenberg_model)
+            jobs.append(vampire)
+            vampire_output, vampire_settings = (
+                vampire.output,
+                self.vampire_maker.settings,
+            )
 
-        doc_job = build_exchange_doc(
-            fit,
-            parent_structure=parent,
+        doc = build_exchange_doc(
+            fit.output,
+            pool=pool.output,
+            parent_structure=parent.output,
             loop_limits={
-                "leave_one_out_tolerance": self.leave_one_out_tolerance,
                 "max_magnetic_sites": self.max_magnetic_sites,
-                "max_rounds": self.max_rounds,
+                "max_shells": self.max_shells,
+                "max_statics": self.max_statics,
+                "orderings_per_parameter": self.orderings_per_parameter,
+                "min_cross_validated_r_squared": self.min_cross_validated_r_squared,
+                "max_exchange_shift": self.max_exchange_shift,
                 "max_cell_size": MAX_CELL_SIZE,
-                "orderings_per_parameter": ORDERINGS_PER_PARAMETER,
+                "max_moment_ratio": MAX_MOMENT_RATIO,
             },
             vampire_output=vampire_output,
             vampire_settings=vampire_settings,
         )
-        jobs.append(doc_job)
-
+        jobs.append(doc)
         return Flow(
             jobs,
-            output=doc_job.output,
+            output=doc.output,
             name=f"{self.name} ({structure.composition.reduced_formula})",
         )
 
-    def _check_inputs(self, structure: Structure) -> None:
-        """Raise ValueError if the settings or `structure` cannot start the loop."""
-        if self.leave_one_out_tolerance <= 0:
-            raise ValueError(
-                "leave_one_out_tolerance must be positive, got "
-                f"{self.leave_one_out_tolerance}."
-            )
-        check_magnetic_sites(structure, self.default_magmoms, self.max_magnetic_sites)
+    @abstractmethod
+    def make_static(self, ordering: Structure, kpoint_basis: np.ndarray) -> Job:
+        """Return the static of `ordering` on the k-mesh spanned by `kpoint_basis`.
+
+        `kpoint_basis` holds one generating vector per row, in fractional
+        coordinates of the ordering's reciprocal lattice.
+        """
