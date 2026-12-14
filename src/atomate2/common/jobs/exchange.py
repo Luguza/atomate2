@@ -13,7 +13,11 @@ from pymatgen.analysis.magnetism.analyzer import (
     CollinearMagneticStructureAnalyzer,
     MagneticStructureEnumerator,
 )
-from pymatgen.analysis.magnetism.heisenberg import HeisenbergMapper, ParentCell
+from pymatgen.analysis.magnetism.heisenberg import (
+    HeisenbergMapper,
+    MagneticOrdering,
+    ParentCell,
+)
 from pymatgen.io.vasp.inputs import Kpoints
 
 from atomate2.common.schemas.exchange import (
@@ -146,11 +150,12 @@ def shell_steps(
     A shell count that adds no J gives the same model as the one before, so it is no
     step. The steps end before the first shell count the candidates cannot resolve.
     """
+    orderings = map_orderings(parent, candidates, maker)
     steps: list[int] = []
     previous_parameters = 0
     for shells in range(1, maker.max_shells + 1):
         try:
-            rows = design_matrix(parent, candidates, shells, maker)
+            rows = design_matrix(parent, orderings, shells, maker)
         except ValueError:  # the parent has fewer bond lengths than shells
             break
         parameters = rows.shape[1]
@@ -218,45 +223,64 @@ def parent_kpoint_mesh(
 # --- Design matrix and selection -----------------------------------------------------
 
 
+def parent_cell(parent: Structure, shells: int, maker: BaseExchangeMaker) -> ParentCell:
+    """Return the parent cell of `parent` with the J's within `shells`."""
+    analyzer = magnetic_analyzer(parent, maker.default_magmoms)
+    species = {species.symbol for species in analyzer.types_of_magnetic_species}
+    return ParentCell(parent, species, shells=shells, symprec=maker.heisenberg_symprec)
+
+
+def map_orderings(
+    parent: Structure, orderings: list[Structure], maker: BaseExchangeMaker
+) -> list[MagneticOrdering]:
+    """Return `orderings` mapped onto the parent cell of `parent`."""
+    cell = parent_cell(parent, 0, maker)
+    return [
+        MagneticOrdering(ordering, cell, default_magmoms=maker.default_magmoms)
+        for ordering in orderings
+    ]
+
+
 def design_matrix(
-    parent: Structure, orderings: list[Structure], shells: int, maker: BaseExchangeMaker
+    parent: Structure,
+    orderings: list[MagneticOrdering],
+    shells: int,
+    maker: BaseExchangeMaker,
 ) -> np.ndarray:
     """Return one design-matrix row per ordering: 1 for E0, then its spin signs per J.
 
     Every J within `shells` gets a column, shortest first, also those no ordering
     resolves yet. Signs, because the moments are unknown before the static.
     """
-    analyzer = magnetic_analyzer(parent, maker.default_magmoms)
-    species = {species.symbol for species in analyzer.types_of_magnetic_species}
-    cell = ParentCell(parent, species, shells=shells, symprec=maker.heisenberg_symprec)
-    return cell.design_matrix(orderings, maker.default_magmoms)
+    cell = parent_cell(parent, shells, maker)
+    return cell.design_matrix(orderings, signs_only=True)
 
 
 def select_orderings(
     parent: Structure,
     candidates: list[Structure],
-    known: list[Structure],
-    first: Structure | None,
-    shells: int,
+    rows: np.ndarray,
+    known: int,
+    first: int | None,
     maker: BaseExchangeMaker,
 ) -> tuple[list[Structure], list[Structure]]:
     """Pick the next batch from `candidates`; return it and the remaining candidates.
 
-    The batch starts with `first`, if given, and grows by greedy D-optimal design on the
-    J's within `shells`: each pick maximizes the gain in log det(X^T X) divided by its
-    cost, the parent cells in its supercell to the COST_EXPONENT. It stops when the
-    orderings reach orderings_per_parameter per parameter and can resolve every J, but
-    a batch that is not empty holds at least one ordering per parameter.
+    `rows` is the design matrix of the `known` orderings, then of the candidates. The
+    batch starts with candidate `first`, if given, and grows by greedy D-optimal
+    design: each pick maximizes the gain in log det(X^T X) divided by its cost, the
+    parent cells in its supercell to the COST_EXPONENT. It stops when the orderings
+    reach orderings_per_parameter per parameter and can resolve every J, but a batch
+    that is not empty holds at least one ordering per parameter.
     """
-    rows = design_matrix(parent, [*known, *candidates], shells, maker)
-    known_rows, candidate_rows = np.split(rows, [len(known)])
+    known_rows, candidate_rows = np.split(rows, [known])
     parameters = rows.shape[1]
     unresolved = parameters - (np.linalg.matrix_rank(known_rows) if known else 0)
-    missing = maker.orderings_per_parameter * parameters - len(known)
+    missing = maker.orderings_per_parameter * parameters - known
     batch_size = max(missing, unresolved)
     costs = [(len(c) / len(parent)) ** COST_EXPONENT for c in candidates]
 
-    selected = [candidates.index(first)] if first is not None else []
+    selected = [first] if first is not None else []
     if selected or batch_size > 0:
         # Each round waits in the queue, so a round with few statics wastes time.
         batch_size = max(batch_size, parameters)
@@ -299,8 +323,10 @@ def run_shell_round(
     left out of the fit.
     """
     shells, previous_shells = pool.shell_steps[step], pool.shell_steps[step - 1]
+    mapped_candidates = map_orderings(parent, candidates, maker)
     if not calculations:
-        batch, remaining = select_orderings(parent, candidates, [], None, shells, maker)
+        rows = design_matrix(parent, mapped_candidates, shells, maker)
+        batch, remaining = select_orderings(parent, candidates, rows, 0, None, maker)
         return queue_round(maker, parent, pool, batch, remaining, [], [], step)
 
     structures, energies = collect_orderings(calculations)
@@ -309,8 +335,8 @@ def run_shell_round(
     ).get_heisenberg_model()
     mapper = fit_exchange(structures, energies, parent, shells, maker)
     current = mapper.get_heisenberg_model()
-    stable = mapper.structures
-    lowest = predicted_lowest_candidate(mapper, candidates)
+    stable = mapper.orderings
+    lowest = predicted_lowest_candidate(mapper, mapped_candidates)
     dropped = current.dropped_exchange
     fit_quality = current.cross_validated_r_squared
     shift = largest_exchange_shift(previous, current)
@@ -348,8 +374,11 @@ def run_shell_round(
         step += 1
 
     # Empty after "next_shell" if the orderings so far already resolve the next step.
+    rows = design_matrix(
+        parent, [*stable, *mapped_candidates], pool.shell_steps[step], maker
+    )
     batch, remaining = select_orderings(
-        parent, candidates, stable, lowest, pool.shell_steps[step], maker
+        parent, candidates, rows, len(stable), lowest, maker
     )
     if not batch and decision == "more_orderings":
         return stop_loop(final, final_shells, rounds, "candidates_exhausted")
@@ -502,15 +531,15 @@ def largest_exchange_shift(
 
 
 def predicted_lowest_candidate(
-    mapper: HeisenbergMapper, candidates: list[Structure]
-) -> Structure | None:
-    """Return the candidate `mapper`'s fit predicts below every fitted ordering, if any.
+    mapper: HeisenbergMapper, candidates: list[MagneticOrdering]
+) -> int | None:
+    """Return the index of the candidate `mapper` predicts lowest of all, if any.
 
     Fitted and candidate orderings are predicted alike, from their spin signs and the
     RMS moment of the lowest fitted ordering, so the comparison does not depend on how
     the moments changed in the statics.
     """
-    computed = mapper.structures
+    computed = mapper.orderings
     lowest_index = int(np.argmin(mapper.energies_per_magnetic_ion))
     lowest_moments = mapper.magnetic_structures[lowest_index].site_properties["magmom"]
     moment = float(np.sqrt(np.mean(np.square(lowest_moments))))
@@ -518,7 +547,7 @@ def predicted_lowest_candidate(
         [*computed, *candidates], moment
     )
     lowest = int(np.argmin(predicted))
-    return candidates[lowest - len(computed)] if lowest >= len(computed) else None
+    return lowest - len(computed) if lowest >= len(computed) else None
 
 
 # --- Document ------------------------------------------------------------------------

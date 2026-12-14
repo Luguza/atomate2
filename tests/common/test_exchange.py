@@ -21,7 +21,9 @@ from pymatgen.io.vasp.inputs import Kpoints
 from atomate2.common.flows.exchange import BaseExchangeMaker
 from atomate2.common.jobs import exchange as exchange_jobs
 from atomate2.common.jobs.exchange import (
+    design_matrix,
     judge_round,
+    map_orderings,
     prepare_candidates,
     required_divisions,
     run_shell_round,
@@ -230,14 +232,22 @@ def test_required_divisions(matrix, divisions):
     assert required_divisions(np.array(matrix)) == divisions
 
 
+def sign_rows(parent: Structure, orderings: list[Structure]) -> np.ndarray:
+    """Return the design matrix of `orderings` at one shell, from their spin signs."""
+    maker = ModelExchangeMaker()
+    return design_matrix(parent, map_orderings(parent, orderings, maker), 1, maker)
+
+
 def test_select_orderings_prefers_the_smaller_supercell(parent):
     a_afm_scaling, a_afm_sign = ORDERINGS["a_afm"]
     large_supercell = make_ordering(parent, (4, 1, 1), a_afm_sign)
     small_supercell = make_ordering(parent, a_afm_scaling, a_afm_sign)
-    known = [make_ordering(parent, *ORDERINGS["fm"])]
+    known = make_ordering(parent, *ORDERINGS["fm"])
+    candidates = [large_supercell, small_supercell]
+    rows = sign_rows(parent, [known, *candidates])
 
     selected, _remaining = select_orderings(
-        parent, [large_supercell, small_supercell], known, None, 1, ModelExchangeMaker()
+        parent, candidates, rows, 1, None, ModelExchangeMaker()
     )
 
     assert selected[0] is small_supercell
@@ -245,9 +255,10 @@ def test_select_orderings_prefers_the_smaller_supercell(parent):
 
 def test_select_orderings_starts_with_the_given_ordering(parent):
     candidates = make_orderings(parent)
+    rows = sign_rows(parent, candidates)
 
     selected, _remaining = select_orderings(
-        parent, candidates, [], candidates[-1], 1, ModelExchangeMaker()
+        parent, candidates, rows, 0, len(candidates) - 1, ModelExchangeMaker()
     )
 
     assert selected[0] is candidates[-1]
