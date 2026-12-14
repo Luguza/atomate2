@@ -104,7 +104,6 @@ class BaseExchangeMaker(Maker, ABC):
     max_shells: int = 6
     max_statics: int = 60
     orderings_per_parameter: int = 2
-    # Clean benchmark fits reach 0.99; FeSn, a poor fit, 0.90.
     min_cross_validated_r_squared: float = 0.95
     max_exchange_shift: float = 2.0
     # atomate2's VASP default for non-metals.

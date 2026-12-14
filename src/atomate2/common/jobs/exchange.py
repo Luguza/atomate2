@@ -513,9 +513,16 @@ def largest_exchange_shift(
     their numbers can change with the shell count.
     """
 
-    def by_bond(model: HeisenbergModel) -> dict[tuple[str, float], tuple[float, float]]:
+    def by_bond(
+        model: HeisenbergModel,
+    ) -> dict[tuple[tuple[int, int], float], tuple[float, float]]:
+        sublattices_of = {
+            label: pair
+            for pair, labels in model.interactions.items()
+            for label in labels
+        }
         return {
-            (label.split("(")[1], round(model.dists[label], 3)): (
+            (sublattices_of[label], round(model.dists[label], 3)): (
                 model.ex_params[label],
                 max(error, SMALLEST_STANDARD_ERROR),
             )
