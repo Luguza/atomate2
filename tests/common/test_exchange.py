@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 from emmet.core.tasks import OutputDoc, TaskDoc
 from jobflow import Job, Maker, job, run_locally
+from monty.json import jsanitize
 from pymatgen.core import Lattice, Structure
 from pymatgen.io.vampire import VampireOutput
 from pymatgen.io.vasp.inputs import Kpoints
@@ -389,6 +390,21 @@ def test_make_adds_the_critical_temperature(
     assert doc.critical_temperature == mock_vampire
     assert doc.vampire_settings == vampire_maker.settings
     assert isinstance(doc.vampire_output, VampireOutput)
+
+
+def test_stored_document_keeps_the_class_of_the_scan_and_its_settings(
+    parent, model_enumerator, mock_vampire, tmp_path
+):
+    flow = ModelExchangeMaker(vampire_maker=VampireMaker()).make(parent)
+    response = run_locally(
+        flow, root_dir=tmp_path, create_folders=True, ensure_success=True
+    )
+    doc = response[flow.output.uuid][1].output
+
+    stored = jsanitize(doc, strict=True, enum_values=True, allow_bson=True)
+
+    assert stored["vampire_output"]["@class"] == "VampireOutput"
+    assert stored["vampire_settings"]["@class"] == "MonteCarloSettings"
 
 
 def test_scan_that_misses_the_transition_gives_no_critical_temperature():
