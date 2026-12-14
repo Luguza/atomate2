@@ -10,9 +10,11 @@ import pytest
 from jobflow import run_locally
 from pymatgen.analysis.magnetism.heisenberg import HeisenbergMapper, HeisenbergModel
 from pymatgen.core import Lattice, Structure
-from pymatgen.io.vampire import VampireOutput
+from pymatgen.io.vampire import MonteCarloSettings, VampireOutput
+from pytest import approx
 
 from atomate2.vampire.jobs import VampireMaker
+from atomate2.vampire.schemas import VampireTaskDocument
 from atomate2.vampire.run import STDERR_FILE, STDOUT_FILE, run_vampire
 
 EXCHANGE = -10.0  # meV per bond of the square lattice below
@@ -56,16 +58,48 @@ def heisenberg_model() -> HeisenbergModel:
     return mapper.get_heisenberg_model()
 
 
-def test_vampire_maker_returns_the_scan(heisenberg_model, mock_vampire, tmp_path):
-    job = VampireMaker().make(heisenberg_model)
+def test_vampire_maker_returns_the_scan_and_its_settings(
+    heisenberg_model, mock_vampire, tmp_path
+):
+    maker = VampireMaker()
+    job = maker.make(heisenberg_model)
 
     response = run_locally(
         job, root_dir=tmp_path, create_folders=True, ensure_success=True
     )
-    output = response[job.uuid][1].output
+    document = response[job.uuid][1].output
 
-    assert isinstance(output, VampireOutput)
-    assert output.critical_temperature == mock_vampire
+    assert isinstance(document, VampireTaskDocument)
+    assert isinstance(document.output, VampireOutput)
+    assert document.output.critical_temperature == mock_vampire
+    assert document.settings == maker.scan_settings(heisenberg_model)
+
+
+def test_scan_ends_at_a_multiple_of_the_mean_field_temperature(heisenberg_model):
+    maker = VampireMaker(max_temperature_per_mean_field_tc=1.25, total_steps=100)
+
+    settings = maker.scan_settings(heisenberg_model)
+
+    max_temperature = 1.25 * heisenberg_model.mean_field_critical_temperature
+    assert settings.max_temperature == approx(max_temperature)
+    assert settings.min_temperature == approx(max_temperature / 100)
+    assert settings.temperature_step == approx(max_temperature / 100)
+
+
+def test_scan_keeps_the_monte_carlo_steps_of_the_settings(heisenberg_model):
+    steps = MonteCarloSettings(equilibration_steps=5000, averaging_steps=10000)
+
+    settings = VampireMaker(settings=steps).scan_settings(heisenberg_model)
+
+    assert settings.equilibration_steps == 5000
+    assert settings.averaging_steps == 10000
+
+
+def test_without_a_mean_field_multiple_the_scan_keeps_its_range(heisenberg_model):
+    fixed = MonteCarloSettings(max_temperature=1500)
+    maker = VampireMaker(settings=fixed, max_temperature_per_mean_field_tc=None)
+
+    assert maker.scan_settings(heisenberg_model) == fixed
 
 
 def test_run_vampire_logs_stdout_and_stderr(tmp_path, monkeypatch):

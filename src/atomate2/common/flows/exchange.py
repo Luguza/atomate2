@@ -141,8 +141,8 @@ class BaseExchangeMaker(Maker, ABC):
             vampire = self.vampire_maker.make(fit.output.heisenberg_model)
             jobs.append(vampire)
             vampire_output, vampire_settings = (
-                vampire.output,
-                self.vampire_maker.settings,
+                vampire.output.output,
+                vampire.output.settings,
             )
 
         doc = build_exchange_doc(

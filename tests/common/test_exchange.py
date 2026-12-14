@@ -388,7 +388,7 @@ def test_make_adds_the_critical_temperature(
     doc = response[flow.output.uuid][1].output
 
     assert doc.critical_temperature == mock_vampire
-    assert doc.vampire_settings == vampire_maker.settings
+    assert doc.vampire_settings == vampire_maker.scan_settings(doc.heisenberg_model)
     assert isinstance(doc.vampire_output, VampireOutput)
 
 
