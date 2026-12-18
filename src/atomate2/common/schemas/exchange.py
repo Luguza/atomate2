@@ -60,9 +60,10 @@ class ShellRound(BaseModel):
     dropped_exchange: list[str] = Field(
         description="J's the stable orderings cannot separate, so the fit left out."
     )
-    cross_validated_r_squared: float = Field(
+    cross_validated_r_squared: float | None = Field(
         description="Share of the energy variance the fit predicts for orderings it "
-        "left out."
+        "left out. None stands for -inf, which occurs when one ordering alone fixes a "
+        "parameter."
     )
     exchange_shift: float = Field(
         description="Largest change of a J from the previous step's fit, in combined "

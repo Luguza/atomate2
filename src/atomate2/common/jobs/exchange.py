@@ -356,7 +356,10 @@ def run_shell_round(
             added_atom_counts=[len(t.structure) for t in calculations[-1] if t],
             stable_orderings=len(stable),
             dropped_exchange=dropped,
-            cross_validated_r_squared=fit_quality,
+            # None for -inf, which jobflow-remote would pass to the next job as null.
+            cross_validated_r_squared=(
+                fit_quality if math.isfinite(fit_quality) else None
+            ),
             exchange_shift=shift,
             decision=decision,
         ),

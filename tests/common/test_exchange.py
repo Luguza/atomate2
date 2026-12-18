@@ -11,10 +11,11 @@ from dataclasses import dataclass, field
 from math import isclose
 
 import numpy as np
+import orjson
 import pytest
 from emmet.core.tasks import OutputDoc, TaskDoc
 from jobflow import Job, Maker, job, run_locally
-from monty.json import jsanitize
+from monty.json import MontyDecoder, jsanitize
 from pymatgen.core import Lattice, Structure
 from pymatgen.io.vampire import VampireOutput
 from pymatgen.io.vasp.inputs import Kpoints
@@ -299,18 +300,44 @@ def test_shell_loop_converges_on_exact_energies(parent, memory_jobstore):
     assert fit.rounds[-1].decision == "converged"
 
 
-def test_shell_loop_moves_on_without_statics_if_none_are_needed(
-    parent, memory_jobstore
-):
-    computed = [
+def computed_statics(orderings: list[Structure]) -> list[TaskDoc]:
+    """Return the static output of each ordering under the model energies."""
+    return [
         TaskDoc(
             structure=ordering,
             output=OutputDoc(energy=model_energy(ordering), structure=ordering),
             dir_name="model",
             calcs_reversed=[],
         )
-        for ordering in make_orderings(parent)
+        for ordering in orderings
     ]
+
+
+def test_round_with_undefined_r_squared_survives_orjson(parent, memory_jobstore):
+    # Three orderings for E0, J1 and J2: each alone fixes a parameter.
+    orderings = make_orderings(parent)
+    computed, candidates = computed_statics(orderings[:3]), orderings[3:]
+    pool = CandidatePool(
+        candidates=candidates, parent_kpoint_mesh=MESH, shell_steps=SHELL_STEPS
+    )
+    loop = run_shell_round(
+        ModelExchangeMaker(), parent, pool, candidates, [computed], [], step=1
+    )
+
+    run_locally(loop, store=memory_jobstore)
+    first_round = loop.output.resolve(memory_jobstore).rounds[0]
+    # jobflow-remote writes job inputs with orjson, which turns infinities into null.
+    written = orjson.dumps(jsanitize(first_round, strict=True))
+    reloaded = MontyDecoder().process_decoded(orjson.loads(written))
+
+    assert first_round.cross_validated_r_squared is None
+    assert reloaded == first_round
+
+
+def test_shell_loop_moves_on_without_statics_if_none_are_needed(
+    parent, memory_jobstore
+):
+    computed = computed_statics(make_orderings(parent))
     pool = CandidatePool(
         candidates=[], parent_kpoint_mesh=MESH, shell_steps=SHELL_STEPS
     )
