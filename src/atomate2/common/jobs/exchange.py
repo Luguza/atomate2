@@ -435,6 +435,9 @@ def queue_round(
         kpoint_basis = (supercell_matrix(ordering, parent) / pool.parent_kpoint_mesh).T
         static = maker.make_static(ordering, kpoint_basis)
         static.append_name(f" {number}/{len(batch)} (round {len(rounds) + 1})")
+        # In jobflow-remote a static also waits for the replaced job's parents, which
+        # include the last round's statics: let it start if one of them failed.
+        static.config.on_missing_references = OnMissing.NONE
         statics.append(static)
     check = run_shell_round(
         maker,

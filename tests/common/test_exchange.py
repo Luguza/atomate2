@@ -14,7 +14,7 @@ import numpy as np
 import orjson
 import pytest
 from emmet.core.tasks import OutputDoc, TaskDoc
-from jobflow import Job, Maker, job, run_locally
+from jobflow import Job, Maker, OnMissing, job, run_locally
 from monty.json import MontyDecoder, jsanitize
 from pymatgen.core import Lattice, Structure
 from pymatgen.io.vampire import VampireOutput
@@ -27,6 +27,7 @@ from atomate2.common.jobs.exchange import (
     judge_round,
     map_orderings,
     prepare_candidates,
+    queue_round,
     required_divisions,
     run_shell_round,
     select_orderings,
@@ -332,6 +333,23 @@ def test_round_with_undefined_r_squared_survives_orjson(parent, memory_jobstore)
 
     assert first_round.cross_validated_r_squared is None
     assert reloaded == first_round
+
+
+def test_queued_statics_start_after_a_failed_static(parent):
+    orderings = make_orderings(parent)
+    pool = CandidatePool(
+        candidates=orderings, parent_kpoint_mesh=MESH, shell_steps=SHELL_STEPS
+    )
+
+    queued = queue_round(
+        ModelExchangeMaker(), parent, pool, orderings[:2], orderings[2:], [], [], step=1
+    )
+    *statics, _check = queued.replace.jobs
+
+    assert [static.config.on_missing_references for static in statics] == [
+        OnMissing.NONE,
+        OnMissing.NONE,
+    ]
 
 
 def test_shell_loop_moves_on_without_statics_if_none_are_needed(
